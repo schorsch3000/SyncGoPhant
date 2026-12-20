@@ -83,6 +83,7 @@ type Info struct {
 		Zlib         bool `json:"zlib"`
 		SetTimeLimit bool `json:"set_time_limit"`
 		Lint         bool `json:"lint"`
+		Symlink      bool `json:"symlink"`
 	} `json:"features"`
 }
 
@@ -94,6 +95,8 @@ type Entry struct {
 	Mtime int64  `json:"m"`
 	Mode  string `json:"o"`
 	Hash  string `json:"h"`
+	// Target is the symlink target (type l).
+	Target string `json:"k,omitempty"`
 }
 
 // Result is the per-path outcome of a write operation.
@@ -387,6 +390,7 @@ type PutFile struct {
 	Data   []byte
 	Expect string // hash, ExpectAbsent or ExpectAny
 	Lint   bool   // check PHP syntax on the server before replacing
+	Link   string // if set, create a symlink with this target instead (Data is ignored)
 }
 
 // Put uploads files in one request. Every file is checked against Expect on
@@ -402,11 +406,19 @@ func (c *Client) Put(ctx context.Context, files []PutFile, compress bool) ([]Res
 				Mode: 0o644, ModTime: now, Format: tar.FormatPAX,
 				PAXRecords: map[string]string{"SGP.expect": f.Expect, "SGP.sha1": hex.EncodeToString(sum[:])},
 			}
+			if f.Link != "" {
+				h.Typeflag, h.Linkname, h.Size, h.Mode = tar.TypeSymlink, f.Link, 0, 0o777
+				ls := sha1.Sum([]byte(f.Link))
+				h.PAXRecords["SGP.sha1"] = "l:" + hex.EncodeToString(ls[:]) // plan.LinkHash
+			}
 			if f.Lint {
 				h.PAXRecords["SGP.lint"] = "1"
 			}
 			if err := tw.WriteHeader(h); err != nil {
 				return err
+			}
+			if f.Link != "" {
+				continue
 			}
 			if _, err := tw.Write(f.Data); err != nil {
 				return err

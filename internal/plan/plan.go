@@ -3,6 +3,8 @@
 package plan
 
 import (
+	"crypto/sha1"
+	"encoding/hex"
 	"path"
 	"sort"
 	"strings"
@@ -20,12 +22,27 @@ const (
 
 // Entry describes a path on one side.
 type Entry struct {
-	Type  byte
-	Size  int64
-	Mtime int64 // local: ns, remote: s
-	Hash  string
-	Mode  string
+	Type   byte
+	Size   int64
+	Mtime  int64 // local: ns, remote: s
+	Hash   string
+	Mode   string
+	Target string // symlink target
 }
+
+// LinkHash is the content hash of a symlink: it covers the target only, and
+// the prefix keeps it distinct from any file hash, so a file replaced by a
+// link (or the other way around) is a normal content change.
+func LinkHash(target string) string {
+	s := sha1.Sum([]byte(target))
+	return "l:" + hex.EncodeToString(s[:])
+}
+
+// IsLink reports whether a hash is a symlink hash.
+func IsLink(hash string) bool { return len(hash) > 2 && hash[:2] == "l:" }
+
+// IsLink reports whether e is a symlink (false for nil).
+func (e *Entry) IsLink() bool { return e != nil && e.Type == Symlink }
 
 // Tree maps project-relative paths to entries.
 type Tree map[string]Entry
@@ -45,7 +62,7 @@ const (
 	Conflict
 	Record // both sides agree, only update the state
 	Forget // gone on both sides, drop from the state
-	Skip   // unsupported entry (symlink, special file)
+	Skip   // unsupported entry (special file)
 	Hold   // change not transferred because of the path's mode (informational)
 )
 
@@ -98,13 +115,18 @@ type Action struct {
 
 // Size returns the bytes transferred by the action.
 func (a Action) Size() int64 {
-	switch a.Kind {
-	case Push:
+	switch {
+	case a.Kind == Push && !a.Local.IsLink():
 		return a.Local.Size
-	case Pull:
+	case a.Kind == Pull && !a.Remote.IsLink():
 		return a.Remote.Size
 	}
 	return 0
+}
+
+// IsLink reports whether the action writes a symlink.
+func (a Action) IsLink() bool {
+	return (a.Kind == Push && a.Local.IsLink()) || (a.Kind == Pull && a.Remote.IsLink())
 }
 
 // Plan is an ordered list of actions.
@@ -156,7 +178,11 @@ func Build(base map[string]*state.File, local, remote Tree, scope Scope) *Plan {
 		if isDir {
 			// Type clash: directory on one side, something else on the other.
 			if (lok && l.Type != Dir) || (rok && r.Type != Dir) {
-				byPath[p] = newAction(Conflict, p, "file vs directory", b, l, lok, r, rok)
+				what := "file"
+				if (lok && l.Type == Symlink) || (rok && r.Type == Symlink) {
+					what = "symlink"
+				}
+				byPath[p] = newAction(Conflict, p, what+" vs directory", b, l, lok, r, rok)
 				continue
 			}
 			dirs = append(dirs, p)
@@ -226,8 +252,12 @@ func fileAction(p string, b *state.File, l Entry, lok bool, r Entry, rok bool) *
 	if b != nil && b.IsDir() {
 		b = nil
 	}
-	if (lok && l.Type != File) || (rok && r.Type != File) {
+	content := func(t byte) bool { return t == File || t == Symlink }
+	if (lok && !content(l.Type)) || (rok && !content(r.Type)) {
 		return newAction(Skip, p, "not a regular file", b, l, lok, r, rok)
+	}
+	if rok && r.Type == Symlink && r.Hash == "" {
+		return newAction(Skip, p, "symlink; the helper on the server is too old to sync symlinks (sgp helper update)", b, l, lok, r, rok)
 	}
 	mk := func(k Kind, reason string) *Action { return newAction(k, p, reason, b, l, lok, r, rok) }
 	switch {

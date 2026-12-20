@@ -201,6 +201,7 @@ func (s *Syncer) runParallel(ctx context.Context, n int, fn func(i int) error) e
 // Pull
 
 func (s *Syncer) pull(ctx context.Context, list []plan.Action, rep *Report) error {
+	list = s.pullLinks(list, rep)
 	if len(list) == 0 {
 		return nil
 	}
@@ -287,6 +288,10 @@ func (s *Syncer) receive(a plan.Action, r io.Reader, tmpDir string, rep *Report)
 // finishPull moves a verified download into place and records the state.
 // base is the content for the base copy, nil if too large.
 func (s *Syncer) finishPull(a plan.Action, tmpName, got string, base []byte, rep *Report) {
+	if err := s.checkLocalParents(a.Path); err != nil {
+		rep.problem("pull %s: %v", a.Path, err)
+		return
+	}
 	if !s.localUnchanged(a.Path, a.Local) {
 		rep.problem("pull %s: changed locally meanwhile, not overwritten", a.Path)
 		return
@@ -303,7 +308,7 @@ func (s *Syncer) finishPull(a plan.Action, tmpName, got string, base []byte, rep
 		return
 	}
 	mode := os.FileMode(0o644)
-	if st, err := os.Stat(dst); err == nil {
+	if st, err := os.Lstat(dst); err == nil && st.Mode().IsRegular() {
 		mode = st.Mode().Perm()
 	}
 	os.Chmod(tmpName, mode)
@@ -369,6 +374,7 @@ func (s *Syncer) uploadLimit(ctx context.Context) (int64, error) {
 }
 
 func (s *Syncer) push(ctx context.Context, list []plan.Action, rep *Report) error {
+	list = s.pushLinks(ctx, list, rep)
 	if len(list) == 0 {
 		return nil
 	}

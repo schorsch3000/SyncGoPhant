@@ -171,7 +171,7 @@ func newDiffCmd() *cobra.Command {
 					continue
 				}
 				actions = append(actions, a)
-				if a.Remote != nil {
+				if a.Remote != nil && !a.Remote.IsLink() {
 					fetch = append(fetch, a.Path)
 				}
 			}
@@ -196,13 +196,14 @@ func newDiffCmd() *cobra.Command {
 					return err
 				}
 			}
-			for _, a := range actions {
-				l := ""
-				if a.Local != nil {
-					l = s.P.Abs(a.Path)
+			for i, a := range actions {
+				l := syncer.DiffFile(tmp, fmt.Sprintf("l%d", i), a.Local, s.P.Abs(a.Path))
+				r := remoteFiles[a.Path]
+				if a.Remote.IsLink() {
+					r = syncer.DiffFile(tmp, fmt.Sprintf("rl%d", i), a.Remote, "")
 				}
 				fmt.Fprintf(s.Out, "%s\n", headerLine(a.Kind.String()+" "+a.Path+"  ("+a.Reason+")"))
-				syncer.Diff(s.Out, remoteFiles[a.Path], l, "remote/"+a.Path, "local/"+a.Path)
+				syncer.Diff(s.Out, r, l, "remote/"+a.Path, "local/"+a.Path)
 			}
 			if len(actions) == 0 {
 				fmt.Fprintln(s.Out, "no differences")
@@ -227,8 +228,25 @@ func diffBase(s *syncer.Syncer, scope plan.Scope) error {
 	for _, p := range paths {
 		f := snap[p]
 		abs := s.P.Abs(p)
-		st, err := os.Stat(abs)
-		if err == nil && st.Size() == f.Size && st.ModTime().UnixNano() == f.LocalMtime {
+		st, err := os.Lstat(abs)
+		target, lerr := os.Readlink(abs)
+		if lerr == nil || plan.IsLink(f.Hash) {
+			// Symlinks: no base copy, show old and new target.
+			if lerr == nil && plan.LinkHash(target) == f.Hash {
+				continue
+			}
+			any = true
+			fmt.Fprintln(s.Out, headerLine("modified locally "+p))
+			now := "(not a symlink)"
+			if lerr == nil {
+				now = strings.TrimSpace(syncer.LinkText(target))
+			} else if err != nil {
+				now = "(deleted)"
+			}
+			fmt.Fprintln(s.Out, "now: "+now)
+			continue
+		}
+		if err == nil && st.Mode().IsRegular() && st.Size() == f.Size && st.ModTime().UnixNano() == f.LocalMtime {
 			continue
 		}
 		if err == nil {

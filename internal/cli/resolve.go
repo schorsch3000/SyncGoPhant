@@ -170,7 +170,18 @@ func newRestoreCmd() *cobra.Command {
 			var data []byte
 			switch {
 			case strings.HasPrefix(id, "L"):
-				data, err = os.ReadFile(filepath.Join(s.P.Path("history"), id[1:], filepath.FromSlash(rel)))
+				saved := filepath.Join(s.P.Path("history"), id[1:], filepath.FromSlash(rel))
+				if target, lerr := os.Readlink(saved); lerr == nil {
+					if output != "" {
+						return os.Symlink(target, output)
+					}
+					if err := s.RestoreLink(rel, target); err != nil {
+						return err
+					}
+					fmt.Fprintf(s.Out, "restored symlink %s -> %s from %s; the replaced version is in the local history\n", args[0], target, id)
+					return nil
+				}
+				data, err = os.ReadFile(saved)
 			case strings.HasPrefix(id, "R"):
 				data, err = s.C.TrashGet(cmd.Context(), id[1:], rel)
 			default:

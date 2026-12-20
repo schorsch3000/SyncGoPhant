@@ -49,6 +49,10 @@ Conflicts are prompted interactively (`[m]ine [t]heirs [3]-way merge [d]iff …`
 or decided with `--mine`, `--theirs`, `--merge`. PHP files are syntax-checked
 by the server's PHP before they replace anything.
 
+Symlinks are synced as symlinks (the target text, never what they point to)
+and never followed. Prefer relative targets: absolute ones usually differ
+between the server and your machine.
+
 ## Ignore rules and modes
 
 `.sgpignore` files (gitignore syntax, nested files supported) exclude paths.

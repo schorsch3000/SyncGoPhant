@@ -43,7 +43,7 @@ const (
 )
 
 func classify(a plan.Action) conflictCase {
-	isFile := func(e *plan.Entry) bool { return e == nil || e.Type == plan.File }
+	isFile := func(e *plan.Entry) bool { return e == nil || e.Type == plan.File || e.Type == plan.Symlink }
 	switch {
 	case a.Dir || !isFile(a.Local) || !isFile(a.Remote):
 		return caseManual
@@ -56,6 +56,14 @@ func classify(a plan.Action) conflictCase {
 	}
 	return caseManual
 }
+
+// mergeable reports whether a both-sides conflict can be merged: not if
+// either side is a symlink.
+func mergeable(a plan.Action, c conflictCase) bool {
+	return c == caseBoth && !a.Local.IsLink() && !a.Remote.IsLink()
+}
+
+var errLinkMerge = errors.New("symlink, can't merge: choose mine or theirs")
 
 func up(opts Options) bool   { return opts.Direction == plan.Both || opts.Direction == plan.Up }
 func down(opts Options) bool { return opts.Direction == plan.Both || opts.Direction == plan.Down }
@@ -137,7 +145,7 @@ func (s *Syncer) askConflict(ctx context.Context, a plan.Action, c conflictCase,
 	if down(opts) {
 		opt = append(opt, "[t]heirs")
 	}
-	if c == caseBoth {
+	if mergeable(a, c) {
 		opt = append(opt, "[3]-way merge")
 		if merge.Command(s.P.Config.Merge.Tool) != "" {
 			opt = append(opt, "[e]xternal tool")
@@ -170,11 +178,11 @@ func (s *Syncer) askConflict(ctx context.Context, a plan.Action, c conflictCase,
 				return Theirs, true
 			}
 		case "3":
-			if c == caseBoth {
+			if mergeable(a, c) {
 				return Merge, false
 			}
 		case "e":
-			if c == caseBoth && merge.Command(s.P.Config.Merge.Tool) != "" {
+			if mergeable(a, c) && merge.Command(s.P.Config.Merge.Tool) != "" {
 				return strategyTool, false
 			}
 		case "d":
@@ -224,9 +232,12 @@ func (s *Syncer) applyStrategy(ctx context.Context, a plan.Action, c conflictCas
 		if c != caseBoth {
 			return nil, false, errors.New("merge needs the file on both sides")
 		}
+		if !mergeable(a, c) {
+			return nil, false, errLinkMerge
+		}
 		return s.mergeConflict(ctx, a, st == strategyTool, false, opts, rep)
 	case AutoMerge:
-		if c != caseBoth {
+		if !mergeable(a, c) {
 			return nil, false, errors.New(a.Reason + "; needs manual resolution (sgp resolve)")
 		}
 		return s.mergeConflict(ctx, a, false, true, opts, rep)
@@ -303,7 +314,7 @@ func (s *Syncer) keepMine(ctx context.Context, a plan.Action, c conflictCase, re
 		s.removeBase(a.Path)
 	default:
 		var data []byte
-		if a.Remote.Size <= maxBaseSize {
+		if a.Remote.Size <= maxBaseSize && !a.Remote.IsLink() {
 			data, _ = s.fetchRemote(ctx, a)
 		}
 		s.rebaseToRemote(a, data)
@@ -385,8 +396,11 @@ func (s *Syncer) mergeConflict(ctx context.Context, a plan.Action, toolOnly, cle
 // writeLocal replaces a local file atomically, keeping its mode.
 func (s *Syncer) writeLocal(rel string, data []byte) error {
 	abs := s.P.Abs(rel)
+	if err := s.checkLocalParents(rel); err != nil {
+		return err
+	}
 	mode := os.FileMode(0o644)
-	if st, err := os.Stat(abs); err == nil {
+	if st, err := os.Lstat(abs); err == nil && st.Mode().IsRegular() {
 		mode = st.Mode().Perm()
 	}
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
@@ -402,8 +416,8 @@ func (s *Syncer) showConflictDiff(ctx context.Context, a plan.Action) {
 		return
 	}
 	defer os.RemoveAll(tmp)
-	rf, lf := "", ""
-	if a.Remote != nil {
+	rf, lf := DiffFile(tmp, "remote", a.Remote, ""), DiffFile(tmp, "local", a.Local, s.P.Abs(a.Path))
+	if a.Remote != nil && !a.Remote.IsLink() {
 		data, err := s.fetchRemote(ctx, a)
 		if err != nil {
 			fmt.Fprintln(s.Err, "! "+err.Error())
@@ -411,9 +425,6 @@ func (s *Syncer) showConflictDiff(ctx context.Context, a plan.Action) {
 		}
 		rf = filepath.Join(tmp, "remote")
 		os.WriteFile(rf, data, 0o600)
-	}
-	if a.Local != nil {
-		lf = s.P.Abs(a.Path)
 	}
 	Diff(s.Err, rf, lf, "remote/"+a.Path, "local/"+a.Path)
 }

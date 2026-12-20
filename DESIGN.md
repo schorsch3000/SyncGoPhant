@@ -402,7 +402,7 @@ request / response body:
 
 - All paths are relative to `SGP_ROOT`, normalized, `..` rejected.
 - After resolving, `realpath` of the parent must lie inside `SGP_ROOT`.
-- Symlinks are reported in the manifest but never followed or written through.
+- Symlinks are synced as symlinks and never followed or written through (see below).
 - The helper itself and `SGP_DATA_DIR` are never listed, read or written by file ops.
 
 ### Operations
@@ -765,3 +765,18 @@ ftp:
 ## 20. Open questions
 
 None at the moment.
+
+## 21. Symlinks
+
+Symlinks are synced as links. Only the target text is compared and transferred; neither side ever follows a link.
+
+- **Hash.** A link's content hash is `l:` + sha1 of its target. The prefix keeps it distinct from any file hash, so the planner treats links like files: a retarget is a modification, and a file replaced by a link (or the reverse) is a normal content change with the usual compare-and-swap.
+- **Manifest.** The helper reports links as type `l` with `k` (target), `s` (target length) and `h` (link hash). A helper before 0.3.0 sends no target; such links are skipped with a hint to run `sgp helper update`.
+- **Pull.** No download: the target comes from the manifest. The link is created under a temporary name and renamed into place.
+- **Push.** A tar entry of type symlink (`linkpath` PAX record for long targets) with `SGP.expect` and `SGP.sha1` = link hash. The helper creates the link under a temporary name with `symlink()` and commits it like a file. `op=info` reports `features.symlink`; without it, pushes of links fail with a clear message.
+- **Never through a link.** The helper refuses writes whose parent path contains a symlink; only the final component may be a link, which `rename`/`unlink` replace or remove without following. Locally, writes below a symlinked directory are refused the same way. The manifest doesn't descend into linked directories, and the local scan doesn't either.
+- **No chmod, no trash copy.** Modes are not carried over to or from links (chmod follows links). Replaced or deleted links are not copied to the trash (that would read through them); the journal records the old and new target (`ok`, `nk`).
+- **Conflicts.** Links can't be merged: mine or theirs only; automatic merge in watch mode leaves link conflicts alone. A link vs a directory is a manual conflict.
+- **History.** A replaced local link is kept in `.sgp/history` as a link; `sgp restore` recreates it.
+- **Targets are verbatim.** Absolute targets mean the same path on both machines, which usually differs between the server and the working copy. Relative targets inside the tree are the portable choice.
+

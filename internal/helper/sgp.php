@@ -15,7 +15,7 @@ const SGP_ALLOW_IPS = array();        // empty = any
 //SGP_CONFIG_END
 // ---- end of configuration ----
 
-const SGP_VERSION = '0.2.0';
+const SGP_VERSION = '0.3.0';
 const SGP_PROTOCOL = 1;
 const SGP_MAX_FRAME = 1048576;
 const SGP_GUARD = "<?php exit; ?>\n";
@@ -384,8 +384,12 @@ class SgpPaths
         if ($this->isReserved($abs)) {
             throw new SgpError('path', 'reserved path: ' . $rel);
         }
+        // Parents must not be symlinks. The target itself may be one: it is
+        // replaced or removed (rename/unlink act on the link), never written through.
         $cur = $this->root;
-        foreach (explode('/', $rel) as $part) {
+        $parts = explode('/', $rel);
+        array_pop($parts);
+        foreach ($parts as $part) {
             $cur .= '/' . $part;
             if (is_link($cur)) {
                 throw new SgpError('path', 'path contains a symlink: ' . $rel);
@@ -501,12 +505,12 @@ function sgp_octal($n, $width)
     return str_pad(decoct($n), $width - 1, '0', STR_PAD_LEFT) . "\0";
 }
 
-function sgp_tar_block($name, $size, $mode, $mtime, $type)
+function sgp_tar_block($name, $size, $mode, $mtime, $type, $link = '')
 {
     $h = str_pad(substr($name, 0, 100), 100, "\0")
         . sgp_octal($mode, 8) . sgp_octal(0, 8) . sgp_octal(0, 8)
         . sgp_octal($size, 12) . sgp_octal($mtime, 12)
-        . '        ' . $type . str_repeat("\0", 100)
+        . '        ' . $type . str_pad(substr($link, 0, 100), 100, "\0")
         . "ustar\0" . '00' . str_repeat("\0", 32 + 32 + 8 + 8 + 155 + 12);
     $sum = array_sum(unpack('C*', $h));
     return substr_replace($h, str_pad(decoct($sum), 6, '0', STR_PAD_LEFT) . "\0 ", 148, 8);
@@ -568,6 +572,7 @@ function sgp_tar_next($in)
         $size = octdec(trim(substr($h, 124, 12), " \0"));
         $mode = octdec(trim(substr($h, 100, 8), " \0"));
         $type = $h[156];
+        $link = rtrim(substr($h, 157, 100), "\0");
         if ($type === 'x' || $type === 'g') {
             $data = $in->readExact($size);
             $in->readExact(strlen(sgp_tar_pad($size)));
@@ -598,7 +603,10 @@ function sgp_tar_next($in)
         if (isset($pax['size'])) {
             $size = (int)$pax['size'];
         }
-        return array('name' => $name, 'size' => $size, 'mode' => $mode, 'type' => $type, 'pax' => $pax);
+        if (isset($pax['linkpath'])) {
+            $link = $pax['linkpath'];
+        }
+        return array('name' => $name, 'size' => $size, 'mode' => $mode, 'type' => $type, 'link' => $link, 'pax' => $pax);
     }
 }
 
@@ -632,8 +640,15 @@ function sgp_stat_type($st)
     return 'o';
 }
 
+// sgp_link_hash is the content hash of a symlink: 'l:' + sha1 of the target.
+function sgp_link_hash($target)
+{
+    return 'l:' . sha1($target);
+}
+
 // sgp_current returns '-' if the path doesn't exist, 'dir' for a directory,
-// 'other' for anything that isn't a regular file, else the sha1.
+// the link hash for a symlink, 'other' for anything else that isn't a
+// regular file, else the sha1.
 function sgp_current($abs)
 {
     clearstatcache(true, $abs);
@@ -644,6 +659,13 @@ function sgp_current($abs)
     $t = sgp_stat_type($st);
     if ($t === 'd') {
         return 'dir';
+    }
+    if ($t === 'l') {
+        $target = @readlink($abs);
+        if ($target === false) {
+            throw new SgpError('io', 'cannot read symlink');
+        }
+        return sgp_link_hash($target);
     }
     if ($t !== 'f') {
         return 'other';
@@ -657,6 +679,9 @@ function sgp_current($abs)
 
 function sgp_trash($paths, $abs, $rel)
 {
+    if (is_link($abs)) {
+        return; // never read through a link; the journal records its target
+    }
     static $dir = null;
     if ($dir === null) {
         sgp_trash_prune($paths);
@@ -734,11 +759,11 @@ function sgp_lint($file)
 
 const SGP_JOURNAL_MAX = 4194304;
 
-function sgp_journal($paths, $op, $rel, $old, $new)
+function sgp_journal($paths, $op, $rel, $old, $new, $extra = array())
 {
     $file = $paths->data . '/journal.php';
-    $line = json_encode(array('t' => time(), 'u' => isset($GLOBALS['sgp_user']) ? $GLOBALS['sgp_user'] : '',
-            'op' => $op, 'p' => $rel, 'o' => $old, 'n' => $new), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n";
+    $line = json_encode(array_merge(array('t' => time(), 'u' => isset($GLOBALS['sgp_user']) ? $GLOBALS['sgp_user'] : '',
+            'op' => $op, 'p' => $rel, 'o' => $old, 'n' => $new), $extra), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n";
     $lock = sgp_lock($paths, 'journal');
     try {
         clearstatcache(true, $file);
@@ -777,9 +802,12 @@ function sgp_journal_entries($paths)
     return $out;
 }
 
-// sgp_commit atomically replaces $rel with $tmp if the current content matches $expect.
+// sgp_commit atomically replaces $rel with $tmp (a file or a symlink) if the
+// current content matches $expect. Modes are only carried over between files:
+// chmod would follow a symlink.
 function sgp_commit($paths, $rel, $abs, $tmp, $expect, $newHash)
 {
+    $extra = array();
     $lock = sgp_lock($paths, 'commit');
     try {
         $cur = sgp_current($abs);
@@ -790,7 +818,11 @@ function sgp_commit($paths, $rel, $abs, $tmp, $expect, $newHash)
         }
         if ($cur !== '-') {
             sgp_trash($paths, $abs, $rel);
-            @chmod($tmp, fileperms($abs) & 0777);
+            if (is_link($abs)) {
+                $extra['ok'] = (string)@readlink($abs);
+            } elseif (!is_link($tmp)) {
+                @chmod($tmp, fileperms($abs) & 0777);
+            }
         }
         if (!@rename($tmp, $abs)) {
             @unlink($tmp);
@@ -799,11 +831,29 @@ function sgp_commit($paths, $rel, $abs, $tmp, $expect, $newHash)
     } finally {
         sgp_unlock($lock);
     }
-    sgp_journal($paths, 'put', $rel, $cur, $newHash);
     clearstatcache(true, $abs);
-    $st = stat($abs);
+    $st = lstat($abs);
+    if (sgp_stat_type($st) === 'l') {
+        $extra['nk'] = (string)@readlink($abs);
+    }
+    sgp_journal($paths, 'put', $rel, $cur, $newHash, $extra);
     return array('status' => 'ok', 'size' => $st['size'], 'mtime' => $st['mtime'],
         'mode' => sprintf('%04o', $st['mode'] & 0777));
+}
+
+// sgp_tmp_link creates a symlink with a temporary name next to $abs.
+function sgp_tmp_link($abs, $target)
+{
+    if (!sgp_func_available('symlink')) {
+        throw new SgpError('unsupported', 'symlink() is not available on this server');
+    }
+    for ($i = 0; $i < 5; $i++) {
+        $tmp = dirname($abs) . '/.' . basename($abs) . '.sgp-tmp-' . bin2hex(random_bytes(4));
+        if (@symlink($target, $tmp)) {
+            return $tmp;
+        }
+    }
+    throw new SgpError('io', 'cannot create symlink');
 }
 
 function sgp_tmp_for($abs)
@@ -943,6 +993,7 @@ function op_info($paths, $p, $in, $out)
             'zlib' => function_exists('deflate_init'),
             'set_time_limit' => sgp_func_available('set_time_limit'),
             'lint' => function_exists('token_get_all') && defined('TOKEN_PARSE'),
+            'symlink' => sgp_func_available('symlink') && sgp_func_available('readlink'),
         ),
     ));
     $out->close();
@@ -1003,6 +1054,15 @@ function op_manifest($paths, $p, $in, $out)
             } else {
                 $e['s'] = $st['size'];
                 $e['h'] = $h;
+            }
+        } elseif ($t === 'l') {
+            $target = @readlink($abs);
+            if ($target === false) {
+                $e['t'] = 'e';
+            } else {
+                $e['k'] = $target;
+                $e['s'] = strlen($target);
+                $e['h'] = sgp_link_hash($target);
             }
         }
         $out->write(json_encode($e, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n");
@@ -1113,12 +1173,17 @@ function op_put($paths, $p, $in, $out)
     while (($e = sgp_tar_next($in)) !== null) {
         $rel = $e['name'];
         $size = $e['size'];
+        $expect = isset($e['pax']['SGP.expect']) ? $e['pax']['SGP.expect'] : '';
+        $want = isset($e['pax']['SGP.sha1']) ? $e['pax']['SGP.sha1'] : '';
+        if ($e['type'] === '2') {
+            sgp_tar_skip($in, $size);
+            $results[] = sgp_put_link($paths, $rel, $e['link'], $expect, $want);
+            continue;
+        }
         if ($e['type'] !== '0' && $e['type'] !== "\0") {
             sgp_tar_skip($in, $size);
             continue;
         }
-        $expect = isset($e['pax']['SGP.expect']) ? $e['pax']['SGP.expect'] : '';
-        $want = isset($e['pax']['SGP.sha1']) ? $e['pax']['SGP.sha1'] : '';
         try {
             if ($expect === '' || $want === '') {
                 throw new SgpError('protocol', 'missing SGP.expect or SGP.sha1');
@@ -1176,6 +1241,32 @@ function op_put($paths, $p, $in, $out)
     $in->drain();
     $out->header(array('ok' => true, 'results' => $results));
     $out->close();
+}
+
+// sgp_put_link creates or replaces $rel with a symlink to $target.
+function sgp_put_link($paths, $rel, $target, $expect, $want)
+{
+    try {
+        if ($expect === '' || $want === '') {
+            throw new SgpError('protocol', 'missing SGP.expect or SGP.sha1');
+        }
+        if ($target === '' || strpos($target, "\0") !== false) {
+            throw new SgpError('protocol', 'invalid symlink target');
+        }
+        if (sgp_link_hash($target) !== $want) {
+            throw new SgpError('integrity', 'hash mismatch after upload');
+        }
+        $abs = $paths->safe($rel);
+        $paths->mkdirs(dirname($rel) === '.' ? '' : dirname($rel));
+        $tmp = sgp_tmp_link($abs, $target);
+        $r = sgp_commit($paths, $rel, $abs, $tmp, $expect, $want);
+        $r['path'] = $rel;
+        $r['hash'] = $want;
+        return $r;
+    } catch (SgpError $err) {
+        return array('path' => $rel, 'status' => $err->codeName === 'conflict' ? 'conflict' : 'error',
+            'code' => $err->codeName, 'error' => $err->getMessage());
+    }
 }
 
 function op_upload($paths, $p, $in, $out)
@@ -1311,6 +1402,7 @@ function op_delete($paths, $p, $in, $out)
                 } elseif ($cur === 'dir' || $cur === 'other' || ($expect !== '*' && $cur !== $expect)) {
                     $results[] = array('path' => $rel, 'status' => 'conflict', 'current' => $cur);
                 } else {
+                    $extra = is_link($abs) ? array('ok' => (string)@readlink($abs)) : array();
                     sgp_trash($paths, $abs, $rel);
                     if (!@unlink($abs)) {
                         throw new SgpError('io', 'cannot delete file');
@@ -1322,7 +1414,7 @@ function op_delete($paths, $p, $in, $out)
                 sgp_unlock($lock);
             }
             if (isset($deleted)) {
-                sgp_journal($paths, 'delete', $rel, $deleted, '-');
+                sgp_journal($paths, 'delete', $rel, $deleted, '-', $extra);
                 unset($deleted);
             }
         } catch (SgpError $err) {

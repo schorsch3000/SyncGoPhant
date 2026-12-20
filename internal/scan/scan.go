@@ -82,7 +82,15 @@ func Local(root string, m *ignore.Matcher, st *state.State, scope plan.Scope) (*
 			case d.IsDir():
 				e.Type = plan.Dir
 			case info.Mode()&fs.ModeSymlink != 0:
+				target, err := os.Readlink(p)
+				if err != nil {
+					res.Errors = append(res.Errors, err)
+					return nil
+				}
 				e.Type = plan.Symlink
+				e.Target = target
+				e.Size = int64(len(target))
+				e.Hash = plan.LinkHash(target)
 			case info.Mode().IsRegular():
 				e.Type = plan.File
 				e.Size = info.Size()

@@ -332,6 +332,7 @@ func (s *Syncer) toTree(all map[string]remote.Entry, scope plan.Scope) plan.Tree
 			pe.Type = plan.Dir
 		case "l":
 			pe.Type = plan.Symlink
+			pe.Target = e.Target // empty with a helper before 0.3.0: skipped by the planner
 		case "e":
 			fmt.Fprintf(s.Err, "warning: remote file not readable by the helper: %s\n", p)
 			continue

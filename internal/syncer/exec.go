@@ -200,16 +200,26 @@ func (s *Syncer) record(a plan.Action) {
 		s.State.Set(a.Path, &state.File{Type: "dir", RemoteMode: a.Remote.Mode})
 		return
 	}
+	stored := false
+	if a.Local.IsLink() {
+		s.removeBase(a.Path)
+	} else {
+		stored = s.storeBaseFromFile(a.Path)
+	}
 	s.State.Set(a.Path, &state.File{
 		Hash: a.Local.Hash, Size: a.Local.Size, LocalMtime: a.Local.Mtime,
 		RemoteMtime: a.Remote.Mtime, RemoteMode: a.Remote.Mode,
-		BaseStored: s.storeBaseFromFile(a.Path),
+		BaseStored: stored,
 	})
 }
 
 func (s *Syncer) mkdirLocal(list []plan.Action, rep *Report) {
 	sort.Slice(list, func(i, j int) bool { return list[i].Path < list[j].Path })
 	for _, a := range list {
+		if err := s.checkLocalParents(a.Path); err != nil {
+			rep.problem("mkdir local %s: %v", a.Path, err)
+			continue
+		}
 		if err := os.MkdirAll(s.P.Abs(a.Path), 0o755); err != nil {
 			rep.problem("mkdir local %s: %v", a.Path, err)
 			continue
@@ -250,6 +260,10 @@ func (s *Syncer) localUnchanged(rel string, want *plan.Entry) bool {
 	if want == nil {
 		return os.IsNotExist(err)
 	}
+	if err == nil && want.IsLink() {
+		target, err := os.Readlink(s.P.Abs(rel))
+		return err == nil && target == want.Target
+	}
 	if err != nil || !st.Mode().IsRegular() {
 		return false
 	}
@@ -272,6 +286,14 @@ const historyLayout = "20060102-150405"
 
 // backupLocal copies a local file into the history of this run.
 func (s *Syncer) backupLocal(rel string) error {
+	dst := filepath.Join(s.historyDir(), filepath.FromSlash(rel))
+	if target, err := os.Readlink(s.P.Abs(rel)); err == nil {
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		os.Remove(dst)
+		return os.Symlink(target, dst)
+	}
 	src, err := os.ReadFile(s.P.Abs(rel))
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -279,7 +301,6 @@ func (s *Syncer) backupLocal(rel string) error {
 		}
 		return err
 	}
-	dst := filepath.Join(s.historyDir(), filepath.FromSlash(rel))
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
