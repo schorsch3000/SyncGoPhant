@@ -73,7 +73,7 @@ func (s *Syncer) batches(list []plan.Action, limit int64, maxFiles int) (out []*
 	return out, large
 }
 
-// progress prints transfer progress to stderr.
+// progress prints transfer progress with rate and ETA to stderr.
 type progress struct {
 	s          *Syncer
 	label      string
@@ -81,8 +81,18 @@ type progress struct {
 	totalBytes int64
 	files      atomic.Int64
 	bytes      atomic.Int64
+	start      time.Time
 	mu         sync.Mutex
+	last       time.Time // last redraw
 }
+
+// fileCost is the per-file overhead (request share, tar header, hashing,
+// rename) expressed in bytes, so lots of small files and a few big ones get
+// a comparable ETA.
+const fileCost = 16 << 10
+
+// progressRedraw limits how often the progress line is redrawn.
+const progressRedraw = 200 * time.Millisecond
 
 func (p *progress) add(files int, bytes int64) {
 	f := p.files.Add(int64(files))
@@ -91,19 +101,71 @@ func (p *progress) add(files int, bytes int64) {
 		return
 	}
 	p.mu.Lock()
-	fmt.Fprintf(p.s.Err, "\r%s %d/%d files, %s/%s ", p.label, f, p.totalFiles,
-		project.FormatSize(b), project.FormatSize(p.totalBytes))
-	p.mu.Unlock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	if now.Sub(p.last) < progressRedraw && int(f) < p.totalFiles {
+		return
+	}
+	p.last = now
+	fmt.Fprintf(p.s.Err, "\r%s %d/%d files, %s/%s%s\x1b[K", p.label, f, p.totalFiles,
+		project.FormatSize(b), project.FormatSize(p.totalBytes), p.rate(f, b, now))
+}
+
+// rate returns ", 1.2MB/s, 3m10s left" once the estimate is meaningful.
+func (p *progress) rate(files, bytes int64, now time.Time) string {
+	elapsed := now.Sub(p.start)
+	frac := progressFraction(files, bytes, int64(p.totalFiles), p.totalBytes)
+	if elapsed < 2*time.Second || frac <= 0 {
+		return ""
+	}
+	out := fmt.Sprintf(", %s/s", project.FormatSize(int64(float64(bytes)/elapsed.Seconds())))
+	if frac < 1 {
+		out += ", " + formatETA(time.Duration(float64(elapsed)*(1-frac)/frac)) + " left"
+	}
+	return out
+}
+
+// progressFraction is the share of the work done, counting every file as
+// fileCost bytes on top of its size.
+func progressFraction(files, bytes, totalFiles, totalBytes int64) float64 {
+	total := totalBytes + totalFiles*fileCost
+	if total <= 0 {
+		return 0
+	}
+	return min(float64(bytes+files*fileCost)/float64(total), 1)
+}
+
+func formatETA(d time.Duration) string {
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds())+1)
+	case d < time.Hour:
+		return fmt.Sprintf("%dm%02ds", int(d.Minutes()), int(d.Seconds())%60)
+	default:
+		return fmt.Sprintf("%dh%02dm", int(d.Hours()), int(d.Minutes())%60)
+	}
+}
+
+// progressWriter reports bytes as they are written.
+type progressWriter struct {
+	w io.Writer
+	p *progress
+}
+
+func (pw progressWriter) Write(b []byte) (int, error) {
+	n, err := pw.w.Write(b)
+	pw.p.add(0, int64(n))
+	return n, err
 }
 
 func (p *progress) done() {
 	if p.s.Progress && p.totalFiles > 0 {
-		fmt.Fprintln(p.s.Err)
+		fmt.Fprintf(p.s.Err, " in %s\n", time.Since(p.start).Round(100*time.Millisecond))
 	}
 }
 
 func newProgress(s *Syncer, label string, list []plan.Action) *progress {
-	p := &progress{s: s, label: label, totalFiles: len(list)}
+	p := &progress{s: s, label: label, totalFiles: len(list), start: time.Now()}
 	for _, a := range list {
 		p.totalBytes += a.Size()
 	}
@@ -554,9 +616,8 @@ func (s *Syncer) pullLarge(ctx context.Context, a plan.Action, tmpDir string, re
 				if size != a.Remote.Size {
 					return errChanged
 				}
-				n, err := io.Copy(f, r)
+				n, err := io.Copy(progressWriter{f, prog}, r)
 				wrote = n
-				prog.add(0, n)
 				return err
 			})
 		}

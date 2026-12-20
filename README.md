@@ -38,7 +38,7 @@ helper's directory.
 ```sh
 sgp status [paths]        # what changed locally / remotely since the last sync
 sgp diff [paths]          # local vs remote (--base: local vs last sync)
-sgp pull | push | sync    # -n/--dry-run, -y to confirm deletes
+sgp pull | push | sync    # -n/--dry-run, -y to confirm deletes; shows rate and ETA
 sgp watch                 # upload saves immediately, pull remote changes
 sgp resolve [paths]       # conflicts: mine / theirs / 3-way merge
 sgp history [path]        # saved versions (local history and server trash)

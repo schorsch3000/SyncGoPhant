@@ -166,15 +166,21 @@ type Analysis struct {
 
 // Analyze scans both sides and builds the plan.
 func (s *Syncer) Analyze(ctx context.Context, scope plan.Scope) (*Analysis, error) {
+	s.status("scanning local files")
 	local, err := scan.Local(s.P.Root, s.Ignore, s.State, scope)
 	if err != nil {
+		s.status("")
 		return nil, err
+	}
+	if len(local.Errors) > 0 {
+		s.status("")
 	}
 	for _, e := range local.Errors {
 		fmt.Fprintf(s.Err, "warning: %v\n", e)
 	}
 	s.refreshMtimes(local.Tree)
 	rt, err := s.RemoteTree(ctx, scope, local.IgnoredDirs)
+	s.status("")
 	if err != nil {
 		return nil, err
 	}
@@ -212,6 +218,7 @@ func (s *Syncer) RemoteTree(ctx context.Context, scope plan.Scope, exclude []str
 	}
 	var mu sync.Mutex
 	all := map[string]remote.Entry{}
+	mp := s.newManifestProgress(scope)
 	errs := make([]error, len(parts))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, max(s.P.Config.Transfer.Workers, shards))
@@ -231,12 +238,14 @@ func (s *Syncer) RemoteTree(ctx context.Context, scope plan.Scope, exclude []str
 				func(e remote.Entry) error {
 					mu.Lock()
 					all[e.Path] = e
+					mp.update(len(all))
 					mu.Unlock()
 					return nil
 				})
 		}()
 	}
 	wg.Wait()
+	s.status("")
 	if err := errors.Join(errs...); err != nil {
 		return nil, err
 	}
@@ -244,6 +253,67 @@ func (s *Syncer) RemoteTree(ctx context.Context, scope plan.Scope, exclude []str
 		s.cacheManifest(all)
 	}
 	return s.toTree(all, scope), nil
+}
+
+// status shows a transient one-line status on a terminal; "" clears it.
+func (s *Syncer) status(msg string) {
+	if !s.Progress {
+		return
+	}
+	if msg == "" {
+		fmt.Fprint(s.Err, "\r\x1b[K")
+		return
+	}
+	fmt.Fprintf(s.Err, "\r%s\x1b[K", msg)
+}
+
+// manifestProgress reports manifest entries received. The expected count
+// comes from the cached manifest of the last full run.
+type manifestProgress struct {
+	s        *Syncer
+	start    time.Time
+	last     time.Time
+	expected int
+}
+
+func (s *Syncer) newManifestProgress(scope plan.Scope) *manifestProgress {
+	mp := &manifestProgress{s: s, start: time.Now()}
+	if !s.Progress {
+		return mp
+	}
+	if b, err := os.ReadFile(filepath.Join(s.P.Path("cache"), "manifest.json")); err == nil {
+		all := map[string]json.RawMessage{}
+		if json.Unmarshal(b, &all) == nil {
+			for p := range all {
+				if scope.Contains(p) {
+					mp.expected++
+				}
+			}
+		}
+	}
+	s.status("fetching remote manifest")
+	return mp
+}
+
+// update is called with the lock held by the caller.
+func (mp *manifestProgress) update(n int) {
+	if !mp.s.Progress {
+		return
+	}
+	now := time.Now()
+	if now.Sub(mp.last) < progressRedraw {
+		return
+	}
+	mp.last = now
+	msg := fmt.Sprintf("fetching remote manifest: %d entries", n)
+	if mp.expected > 0 {
+		msg = fmt.Sprintf("fetching remote manifest: %d/~%d entries", n, mp.expected)
+		frac := float64(n) / float64(mp.expected)
+		if el := now.Sub(mp.start); el > 2*time.Second && frac > 0 && frac < 1 {
+			msg += ", ~" + formatETA(time.Duration(float64(el)*(1-frac)/frac)) + " left"
+		}
+	}
+	mp.s.status(msg)
 }
 
 // toTree converts manifest entries into a plan tree, applying scope and
