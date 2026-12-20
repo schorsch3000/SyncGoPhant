@@ -48,6 +48,49 @@ jobs:
       - name: Test
         run: go test -count=1 ./...
 
+  helper:
+    name: helper (PHP ${{ matrix.php }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ["7.4", "8.4"]
+    defaults:
+      run:
+        working-directory: helper
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: openssl, zlib
+          coverage: none
+          tools: composer:v2
+
+      - name: Install dependencies
+        run: composer install --no-interaction --no-progress
+
+      - name: PHPUnit
+        run: vendor/bin/phpunit
+
+      - name: PHPStan
+        if: matrix.php == '8.4'
+        run: vendor/bin/phpstan analyse --memory-limit=1G --no-progress
+
+      - name: Rector
+        if: matrix.php == '8.4'
+        run: vendor/bin/rector process --dry-run --no-progress-bar
+
+      - name: Built helper is up to date
+        if: matrix.php == '8.4'
+        run: |
+          php build.php
+          git diff --exit-code -- ../internal/helper/sgp.php || {
+            echo "internal/helper/sgp.php is out of date: run composer build in helper/ and commit it" >&2
+            exit 1
+          }
+
   build:
     runs-on: ubuntu-latest
     steps:

@@ -1,0 +1,19 @@
+parameters:
+    level: max
+    # The built helper must run on PHP 7.4: report functions and syntax that
+    # don't exist there.
+    phpVersion: 70400
+    paths:
+        - src
+        - build.php
+        - tests
+    excludePaths:
+        - tests/stubs
+    bootstrapFiles:
+        - tests/stubs/config-constants.php
+    dynamicConstantNames:
+        - SGP_KEYS
+        - SGP_ROOT
+        - SGP_DATA_DIR
+        - SGP_ALLOW_HTTP
+        - SGP_ALLOW_IPS

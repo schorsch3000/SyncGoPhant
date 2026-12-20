@@ -304,7 +304,8 @@ func (p *Project) WriteConfig(cfg *Config) error {
 	return WriteFileAtomic(target, append([]byte(configHeader), b...), 0o644)
 }
 
-const configHeader = `# SyncGoPhant configuration. See DESIGN.md for all options.
+const configHeader = `# SyncGoPhant configuration. See doc/configuration.md for all options:
+# https://github.com/schorsch3000/SyncGoPhant/blob/main/doc/configuration.md
 # This file may be a symlink to a shared config.
 `
 

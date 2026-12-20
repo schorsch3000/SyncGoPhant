@@ -12,7 +12,7 @@ import (
 var source string
 
 // Version is the helper version embedded in sgp.php.
-const Version = "0.4.0"
+const Version = "0.5.0"
 
 // UpdateProtocols are the versions of the helper's self_update op this sgp
 // can speak, oldest first. sgp can replace any helper that shares one of

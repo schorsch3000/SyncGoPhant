@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,13 +22,22 @@ import (
 )
 
 // RenderHelper renders the helper for this project with the given secret
-// for the project's key id.
+// for the project's key id. Without helper.data_dir in the config, the one
+// of the previously rendered .sgp/sgp.php is used.
 func RenderHelper(p *project.Project, secretB64 string) (string, error) {
 	c := p.Config
+	dataDir := c.Helper.DataDir
+	if dataDir == "" {
+		dataDir = renderedDataDir(p)
+	}
+	if dataDir == "" {
+		return "", fmt.Errorf("helper.data_dir is not set in %s (and no .sgp/sgp.php to take it from); "+
+			"use the one the server uses (sgp info shows it), so keys, journal and locks are kept", p.ConfigPath())
+	}
 	return helper.Render(helper.Options{
 		Keys:      map[string]string{c.Remote.KeyID: secretB64},
 		Root:      c.Helper.Root,
-		DataDir:   c.Helper.DataDir,
+		DataDir:   dataDir,
 		AllowHTTP: c.Helper.AllowHTTP,
 		AllowIPs:  c.Helper.AllowIPs,
 	})
@@ -153,9 +163,52 @@ func (s *Syncer) installHelper(ctx context.Context, src []byte, testSecret []byt
 	return nil
 }
 
+// renderedDataDir returns SGP_DATA_DIR from .sgp/sgp.php, or "".
+func renderedDataDir(p *project.Project) string {
+	b, err := os.ReadFile(p.Path("sgp.php"))
+	if err != nil {
+		return ""
+	}
+	m := renderedDataDirRe.FindSubmatch(b)
+	if m == nil {
+		return ""
+	}
+	return strings.NewReplacer(`\'`, `'`, `\\`, `\`).Replace(string(m[1]))
+}
+
+var renderedDataDirRe = regexp.MustCompile(`(?m)^const SGP_DATA_DIR = '((?:[^'\\]|\\.)*)';`)
+
+// checkHelperConfig makes sure a helper rendered from this config keeps the
+// server's data dir (keys, journal, locks, trash, hash cache live there).
+// A missing helper.data_dir is taken from the server.
+func (s *Syncer) checkHelperConfig(info *remote.Info) error {
+	have := s.P.Config.Helper.DataDir
+	if have == "" {
+		have = renderedDataDir(s.P)
+	}
+	switch {
+	case info.DataDir == "":
+		return nil // helper before 0.5.0: can't tell
+	case have == "":
+		s.P.Config.Helper.DataDir = info.DataDir
+		fmt.Fprintf(s.Err, "using the server's data dir %s; add `data_dir: %s` under helper: in %s\n", info.DataDir, info.DataDir, s.P.ConfigPath())
+	case have != info.DataDir:
+		return fmt.Errorf("the helper on the server uses data dir %q, but %s says %q; set helper.data_dir: %q "+
+			"(otherwise added keys, the journal, locks and the trash would be left behind)", info.DataDir, s.P.ConfigPath(), have, info.DataDir)
+	}
+	return nil
+}
+
 // UpdateHelper uploads the helper of this sgp version. Replacing a newer
 // helper needs downgrade.
 func (s *Syncer) UpdateHelper(ctx context.Context, downgrade bool) error {
+	info, err := s.FreshInfo(ctx)
+	if err != nil {
+		return err
+	}
+	if err := s.checkHelperConfig(info); err != nil {
+		return err
+	}
 	sec, err := s.P.SecretBase64()
 	if err != nil {
 		return err
@@ -191,6 +244,13 @@ func (s *Syncer) RotateKey(ctx context.Context) error {
 	}
 	var src string
 	if builtin {
+		info, err := s.FreshInfo(ctx)
+		if err != nil {
+			return err
+		}
+		if err := s.checkHelperConfig(info); err != nil {
+			return err
+		}
 		if src, err = RenderHelper(s.P, newB64); err != nil {
 			return err
 		}

@@ -37,11 +37,11 @@ func fakeVersion(t *testing.T, v string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := "const SGP_VERSION = '" + helper.Version + "';"
+	old := "public const VERSION = '" + helper.Version + "';"
 	if !strings.Contains(src, old) {
 		t.Fatal("version constant not found")
 	}
-	return strings.Replace(src, old, "const SGP_VERSION = '"+v+"';", 1)
+	return strings.Replace(src, old, "public const VERSION = '"+v+"';", 1)
 }
 
 func analyzeErr(e *env) error {

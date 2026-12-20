@@ -80,7 +80,10 @@ type Info struct {
 	Server          string `json:"server"`
 	Time            int64  `json:"time"`
 	Root            string `json:"root"`
-	Limits          struct {
+	// DataDir is the helper's data dir setting (as rendered, possibly
+	// relative); empty for helpers before 0.5.0.
+	DataDir string `json:"data_dir"`
+	Limits  struct {
 		PostMaxSize       int64 `json:"post_max_size"`
 		UploadMaxFilesize int64 `json:"upload_max_filesize"`
 		MemoryLimit       int64 `json:"memory_limit"`

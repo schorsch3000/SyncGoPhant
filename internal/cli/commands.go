@@ -182,6 +182,14 @@ func newCloneCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// Take the helper's data dir, so a helper update from this copy
+			// keeps keys, journal and locks.
+			if info, err := s.FreshInfo(cmd.Context()); err == nil && info.DataDir != "" {
+				p.Config.Helper.DataDir = info.DataDir
+				if err := p.WriteConfig(p.Config); err != nil {
+					return err
+				}
+			}
 			s.TTY = isTerminal(os.Stdin)
 			s.Progress = isTerminal(os.Stderr)
 			s.Verbose = g.verbose
@@ -210,6 +218,9 @@ func newInfoCmd() *cobra.Command {
 			fmt.Printf("helper     %s (protocol %d, local %s)\n", i.HelperVersion, i.Protocol, helper.Version)
 			fmt.Printf("php        %s on %s, %s\n", i.PHPVersion, i.OS, i.Server)
 			fmt.Printf("jail       %s\n", i.Root)
+			if i.DataDir != "" {
+				fmt.Printf("data dir   %s\n", i.DataDir)
+			}
 			fmt.Printf("root       %s\n", orDash(s.P.Config.Remote.Root))
 			fmt.Printf("limits     post_max_size %s, upload_max_filesize %s, memory_limit %s, max_execution_time %ds\n",
 				limit(i.Limits.PostMaxSize), limit(i.Limits.UploadMaxFilesize),
