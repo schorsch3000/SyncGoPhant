@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -65,7 +66,7 @@ type version struct {
 	where string
 }
 
-func listVersions(s *syncer.Syncer, scope plan.Scope, cmd *cobra.Command, withRemote bool) ([]version, error) {
+func listVersions(ctx context.Context, s *syncer.Syncer, scope plan.Scope, withRemote bool) ([]version, error) {
 	var out []version
 	histRoot := s.P.Path("history")
 	runs, _ := os.ReadDir(histRoot)
@@ -93,7 +94,7 @@ func listVersions(s *syncer.Syncer, scope plan.Scope, cmd *cobra.Command, withRe
 			prefixes = []string{""}
 		}
 		for _, pre := range prefixes {
-			err := s.C.TrashList(cmd.Context(), pre, func(e remote.TrashEntry) error {
+			err := s.C.TrashList(ctx, pre, func(e remote.TrashEntry) error {
 				t, err := time.ParseInLocation("20060102-150405", e.ID[:15], time.UTC)
 				if err != nil {
 					return nil
@@ -131,7 +132,7 @@ Restore one with: sgp restore <path> <id>`,
 			if err != nil {
 				return err
 			}
-			vs, err := listVersions(s, scope, cmd, !localOnly)
+			vs, err := listVersions(cmd.Context(), s, scope, !localOnly)
 			if err != nil {
 				return err
 			}

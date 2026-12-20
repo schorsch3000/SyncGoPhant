@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"syncgophant/internal/ignore"
 	"syncgophant/internal/merge"
@@ -40,9 +41,13 @@ type Syncer struct {
 	histDir string
 	in      *bufio.Reader
 
+	lintOnce sync.Once
+	lint     string
+
 	infoOnce sync.Once
 	info     *remote.Info
 	infoErr  error
+	server   *serverCache
 }
 
 // Open prepares a syncer for p.
@@ -61,10 +66,23 @@ func Open(p *project.Project) (*Syncer, error) {
 		return nil, fmt.Errorf("remote.root changed from %q to %q; the sync state no longer matches (remove %s to start over)",
 			st.RemoteRoot, p.Config.Remote.Root, p.Path("state.json"))
 	}
-	return &Syncer{
-		P: p, C: c, State: st, Ignore: ignore.New(p.Root),
+	m, err := p.Matcher()
+	if err != nil {
+		return nil, err
+	}
+	s := &Syncer{
+		P: p, C: c, State: st, Ignore: m,
 		Out: os.Stdout, Err: os.Stderr, In: os.Stdin,
-	}, nil
+		server: loadServerCache(p.Path("server.json")),
+	}
+	switch p.Config.Transfer.Request {
+	case "multipart":
+		c.Multipart = true
+	case "raw":
+	default:
+		c.Multipart = s.server.RequestMode == "multipart"
+	}
+	return s, nil
 }
 
 func (s *Syncer) reader() *bufio.Reader {
@@ -74,10 +92,28 @@ func (s *Syncer) reader() *bufio.Reader {
 	return s.in
 }
 
-// Info returns server info, fetched once per run.
+// Info returns server info. It is cached in .sgp/server.json for a few
+// minutes, so quick commands don't pay an extra round trip.
 func (s *Syncer) Info(ctx context.Context) (*remote.Info, error) {
-	s.infoOnce.Do(func() { s.info, s.infoErr = s.C.Info(ctx) })
+	s.infoOnce.Do(func() {
+		if s.server.Info != nil && time.Since(s.server.Fetched) < infoTTL {
+			s.info = s.server.Info
+			return
+		}
+		s.info, s.infoErr = s.C.Info(ctx)
+		if s.infoErr == nil {
+			s.server.Info, s.server.Fetched = s.info, time.Now()
+			s.server.save()
+		}
+	})
 	return s.info, s.infoErr
+}
+
+// FreshInfo fetches server info, bypassing the cache.
+func (s *Syncer) FreshInfo(ctx context.Context) (*remote.Info, error) {
+	s.server.Info = nil
+	s.infoOnce = sync.Once{}
+	return s.Info(ctx)
 }
 
 // Scope computes the effective scope from user paths and config include.
@@ -133,6 +169,7 @@ func (s *Syncer) Analyze(ctx context.Context, scope plan.Scope) (*Analysis, erro
 		return nil, err
 	}
 	pl := plan.Build(s.State.Snapshot(), local.Tree, rt, scope)
+	s.applyModes(pl)
 	for i, a := range pl.Actions {
 		if a.Kind == plan.Push && a.Local.Size <= maxBaseSize {
 			if b, err := os.ReadFile(s.P.Abs(a.Path)); err == nil && merge.HasMarkers(b) {
@@ -162,7 +199,6 @@ func (s *Syncer) RemoteTree(ctx context.Context, scope plan.Scope, exclude []str
 		}
 	}
 	var mu sync.Mutex
-	tree := plan.Tree{}
 	all := map[string]remote.Entry{}
 	errs := make([]error, len(parts))
 	var wg sync.WaitGroup
@@ -192,6 +228,16 @@ func (s *Syncer) RemoteTree(ctx context.Context, scope plan.Scope, exclude []str
 	if err := errors.Join(errs...); err != nil {
 		return nil, err
 	}
+	if len(scope) == 0 {
+		s.cacheManifest(all)
+	}
+	return s.toTree(all, scope), nil
+}
+
+// toTree converts manifest entries into a plan tree, applying scope and
+// ignore rules.
+func (s *Syncer) toTree(all map[string]remote.Entry, scope plan.Scope) plan.Tree {
+	tree := plan.Tree{}
 	for p, e := range all {
 		if !scope.Contains(p) || s.Ignore.Ignored(p, e.Type == "d") {
 			continue
@@ -212,8 +258,40 @@ func (s *Syncer) RemoteTree(ctx context.Context, scope plan.Scope, exclude []str
 		}
 		tree[p] = pe
 	}
-	s.cacheManifest(all)
-	return tree, nil
+	return tree
+}
+
+// CachedTree returns the remote tree from the last full manifest, if any.
+func (s *Syncer) CachedTree(scope plan.Scope) (plan.Tree, error) {
+	b, err := os.ReadFile(filepath.Join(s.P.Path("cache"), "manifest.json"))
+	if err != nil {
+		return nil, err
+	}
+	all := map[string]remote.Entry{}
+	if err := json.Unmarshal(b, &all); err != nil {
+		return nil, err
+	}
+	return s.toTree(all, scope), nil
+}
+
+// AnalyzeQuick is Analyze for interactive helpers like completion: if the
+// remote manifest can't be fetched before ctx expires, the cached one is
+// used. fresh reports whether the remote data is current.
+func (s *Syncer) AnalyzeQuick(ctx context.Context, scope plan.Scope) (an *Analysis, fresh bool, err error) {
+	local, err := scan.Local(s.P.Root, s.Ignore, s.State, scope)
+	if err != nil {
+		return nil, false, err
+	}
+	rt, err := s.RemoteTree(ctx, scope, local.IgnoredDirs)
+	fresh = err == nil
+	if err != nil {
+		if rt, err = s.CachedTree(scope); err != nil {
+			rt = plan.Tree{}
+		}
+	}
+	pl := plan.Build(s.State.Snapshot(), local.Tree, rt, scope)
+	s.applyModes(pl)
+	return &Analysis{Plan: pl, Local: local, Remote: rt, Scope: scope}, fresh, nil
 }
 
 // cacheManifest stores the last remote listing (used for offline views and completion).

@@ -114,15 +114,15 @@ func TestHelperRoundTrip(t *testing.T) {
 	id := "0123456789abcdef"
 	data := make([]byte, 5000)
 	rand.Read(data)
-	if _, off, err := c.UploadChunk(ctx, id, "chunked.bin", 0, data[:2000], false, "", ""); err != nil || off != 2000 {
+	if _, off, err := c.UploadChunk(ctx, id, "chunked.bin", 0, data[:2000], false, "", "", false); err != nil || off != 2000 {
 		t.Fatalf("chunk 1: %d %v", off, err)
 	}
-	if _, _, err := c.UploadChunk(ctx, id, "chunked.bin", 1000, data[2000:], true, sha(data), remote.ExpectAbsent); err == nil {
+	if _, _, err := c.UploadChunk(ctx, id, "chunked.bin", 1000, data[2000:], true, sha(data), remote.ExpectAbsent, false); err == nil {
 		t.Fatal("offset mismatch not detected")
 	} else if he := (*remote.Error)(nil); !errors.As(err, &he) || he.Code != "offset" {
 		t.Fatalf("offset error: %v", err)
 	}
-	r, _, err := c.UploadChunk(ctx, id, "chunked.bin", 2000, data[2000:], true, sha(data), remote.ExpectAbsent)
+	r, _, err := c.UploadChunk(ctx, id, "chunked.bin", 2000, data[2000:], true, sha(data), remote.ExpectAbsent, false)
 	if err != nil || r == nil || r.Status != "ok" {
 		t.Fatalf("chunk final: %+v %v", r, err)
 	}

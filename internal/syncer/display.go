@@ -42,7 +42,7 @@ func kindColor(k plan.Kind) string {
 		return colRed
 	case plan.Conflict:
 		return colBold + colRed
-	case plan.Skip:
+	case plan.Skip, plan.Hold:
 		return colYellow
 	}
 	return colDim
@@ -111,6 +111,7 @@ func PrintSummary(w io.Writer, pl *plan.Plan, verbose bool) {
 	add(pl.Count(plan.MkdirRemote)+pl.Count(plan.MkdirLocal), "mkdir")
 	add(pl.Count(plan.Conflict), "conflict")
 	add(pl.Count(plan.Skip), "skipped")
+	add(pl.Count(plan.Hold), "held by mode")
 	if verbose {
 		add(pl.Count(plan.Record)+pl.Count(plan.Forget), "state only")
 	}

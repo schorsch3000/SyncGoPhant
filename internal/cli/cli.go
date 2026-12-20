@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/spf13/cobra"
@@ -46,7 +47,7 @@ func Execute() int {
 
 func newRoot() *cobra.Command {
 	root := &cobra.Command{
-		Use:   "sgp",
+		Use:   progName(),
 		Short: "SyncGoPhant: sync a working copy with a webspace via a PHP helper",
 		Long: `SyncGoPhant (sgp) keeps a local working copy in sync with a webspace.
 It detects changes on both sides since the last sync and never overwrites a
@@ -69,9 +70,19 @@ remote change unknowingly.`,
 		newSyncCmd("pull"), newSyncCmd("push"), newSyncCmd("sync"),
 		newResolveCmd(), newHistoryCmd(), newRestoreCmd(),
 		newIgnoredCmd(), newCheckIgnoreCmd(),
-		newHelperCmd(),
+		newHelperCmd(), newProbeCmd(), newRulesCmd(), newRefreshCmd(),
 	)
+	setupCompletion(root)
 	return root
+}
+
+// progName is the name sgp was invoked as (sgp or syncgophant), so
+// generated completion scripts register for the right command.
+func progName() string {
+	if n := filepath.Base(os.Args[0]); n == "syncgophant" {
+		return n
+	}
+	return "sgp"
 }
 
 func isTerminal(f *os.File) bool { return term.IsTerminal(int(f.Fd())) }

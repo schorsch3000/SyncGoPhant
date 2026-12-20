@@ -4,6 +4,7 @@ package ignore
 
 import (
 	"bufio"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -42,6 +43,7 @@ type file struct {
 // concurrent use.
 type Matcher struct {
 	root  string
+	rules []rule
 	mu    sync.Mutex
 	files map[string]*file // dir -> parsed ignore file (nil if none)
 	memo  map[string]Match // dir -> result
@@ -101,6 +103,10 @@ func (m *Matcher) matchOne(rel string, isDir bool) Match {
 		if st, err := os.Stat(filepath.Join(m.root, filepath.FromSlash(rel), ".sgp")); err == nil && st.IsDir() {
 			return Match{Ignored: true, Source: "built-in", Pattern: "nested working copy", Path: rel}
 		}
+	}
+	if mode, i := m.Mode(rel, isDir); mode == ModeIgnore {
+		r := m.rules[i]
+		return Match{Ignored: true, Source: r.source, Pattern: r.text, Path: rel}
 	}
 	var res Match
 	dirs := []string{""}
@@ -252,6 +258,84 @@ func globToRegexp(g string) string {
 		}
 	}
 	return b.String()
+}
+
+// Sync modes.
+const (
+	ModeSync     = "sync"
+	ModePullOnly = "pull-only"
+	ModePushOnly = "push-only"
+	ModeIgnore   = "ignore"
+)
+
+// Rule assigns a mode to paths matching Path (gitignore glob syntax,
+// relative to the project root).
+type Rule struct {
+	Path  string `yaml:"path"`
+	Mode  string `yaml:"mode"`
+	Watch *bool  `yaml:"watch,omitempty"`
+}
+
+type rule struct {
+	pattern
+	mode   string
+	source string
+}
+
+// SetRules installs mode rules. First match wins; a rule matching a
+// directory applies to everything inside it.
+func (m *Matcher) SetRules(rules []Rule) error {
+	var out []rule
+	for i, r := range rules {
+		switch r.Mode {
+		case ModeSync, ModePullOnly, ModePushOnly, ModeIgnore:
+		case "":
+			r.Mode = ModeSync
+		default:
+			return fmt.Errorf("rules[%d]: unknown mode %q (sync, pull-only, push-only, ignore)", i, r.Mode)
+		}
+		p, ok := compile(r.Path)
+		if !ok || p.negate {
+			return fmt.Errorf("rules[%d]: invalid path pattern %q", i, r.Path)
+		}
+		out = append(out, rule{pattern: p, mode: r.Mode, source: fmt.Sprintf("config.yaml rules[%d]", i)})
+	}
+	m.mu.Lock()
+	m.rules = out
+	m.memo = map[string]Match{}
+	m.mu.Unlock()
+	return nil
+}
+
+// Mode returns the sync mode of rel and the index of the deciding rule
+// (-1 if no rule matched, mode sync).
+func (m *Matcher) Mode(rel string, isDir bool) (string, int) {
+	if len(m.rules) == 0 || rel == "" {
+		return ModeSync, -1
+	}
+	cands := []string{rel}
+	for d := path.Dir(rel); d != "."; d = path.Dir(d) {
+		cands = append(cands, d)
+	}
+	for i, r := range m.rules {
+		for j, c := range cands {
+			if r.dirOnly && j == 0 && !isDir {
+				continue
+			}
+			if r.re.MatchString(c) {
+				return r.mode, i
+			}
+		}
+	}
+	return ModeSync, -1
+}
+
+// RuleSource describes rule i.
+func (m *Matcher) RuleSource(i int) (source, pattern string) {
+	if i < 0 || i >= len(m.rules) {
+		return "", ""
+	}
+	return m.rules[i].source, m.rules[i].text
 }
 
 // DefaultFile is the content of a freshly generated .sgpignore.

@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"path"
 	"strings"
@@ -38,6 +39,19 @@ type Client struct {
 	Secret []byte
 	Root   string // project subtree within the helper jail, "" = whole jail
 	HTTP   *http.Client
+	// Multipart sends request bodies as multipart/form-data file uploads
+	// (for firewalls that block application/octet-stream).
+	Multipart bool
+}
+
+// StatusError is an HTTP response that did not come from the helper.
+type StatusError struct {
+	Status  int
+	Snippet string
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("unexpected response from server (HTTP %d, not from the helper; WAF or proxy?): %q", e.Status, e.Snippet)
 }
 
 // Error is an error reported by the helper.
@@ -68,6 +82,7 @@ type Info struct {
 		Exec         bool `json:"exec"`
 		Zlib         bool `json:"zlib"`
 		SetTimeLimit bool `json:"set_time_limit"`
+		Lint         bool `json:"lint"`
 	} `json:"features"`
 }
 
@@ -167,12 +182,25 @@ func (c *Client) call(ctx context.Context, op string, params any, gzipPayload bo
 		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.URL, bytes.NewReader(body.Bytes()))
+	contentType := "application/octet-stream"
+	reqBody := body.Bytes()
+	if c.Multipart {
+		var mp bytes.Buffer
+		mw := multipart.NewWriter(&mp)
+		fw, err := mw.CreateFormFile("f", "data.bin")
+		if err != nil {
+			return nil, err
+		}
+		fw.Write(reqBody)
+		mw.Close()
+		reqBody, contentType = mp.Bytes(), mw.FormDataContentType()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.URL, bytes.NewReader(reqBody))
 	if err != nil {
 		return nil, err
 	}
-	req.ContentLength = int64(body.Len())
-	req.Header.Set("Content-Type", "application/octet-stream")
+	req.ContentLength = int64(len(reqBody))
+	req.Header.Set("Content-Type", contentType)
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return nil, err
@@ -193,8 +221,7 @@ func (c *Client) call(ctx context.Context, op string, params any, gzipPayload bo
 		return nil, errors.New("helper rejected the request (404): wrong URL, wrong secret, or plain HTTP not allowed")
 	case resp.StatusCode != http.StatusOK || !bytes.HasPrefix(peek, []byte(envelope.Magic)):
 		snippet, _ := br.Peek(200)
-		return nil, fmt.Errorf("unexpected response from server (HTTP %d, not from the helper; WAF or proxy?): %q",
-			resp.StatusCode, strings.TrimSpace(string(snippet)))
+		return nil, &StatusError{Status: resp.StatusCode, Snippet: strings.TrimSpace(string(snippet))}
 	}
 
 	keyID, rsalt, pre, err := envelope.ReadPreamble(br)
@@ -351,6 +378,7 @@ type PutFile struct {
 	Path   string
 	Data   []byte
 	Expect string // hash, ExpectAbsent or ExpectAny
+	Lint   bool   // check PHP syntax on the server before replacing
 }
 
 // Put uploads files in one request. Every file is checked against Expect on
@@ -365,6 +393,9 @@ func (c *Client) Put(ctx context.Context, files []PutFile, compress bool) ([]Res
 				Typeflag: tar.TypeReg, Name: c.full(f.Path), Size: int64(len(f.Data)),
 				Mode: 0o644, ModTime: now, Format: tar.FormatPAX,
 				PAXRecords: map[string]string{"SGP.expect": f.Expect, "SGP.sha1": hex.EncodeToString(sum[:])},
+			}
+			if f.Lint {
+				h.PAXRecords["SGP.lint"] = "1"
 			}
 			if err := tw.WriteHeader(h); err != nil {
 				return err
@@ -400,8 +431,8 @@ func (c *Client) results(raw json.RawMessage) ([]Result, error) {
 
 // UploadChunk sends one chunk of a large file. On the final chunk the file is
 // committed with compare-and-swap and the result is returned.
-func (c *Client) UploadChunk(ctx context.Context, id, p string, offset int64, data []byte, final bool, sha1hex, expect string) (*Result, int64, error) {
-	params := map[string]any{"id": id, "path": c.full(p), "offset": offset, "final": final, "sha1": sha1hex, "expect": expect}
+func (c *Client) UploadChunk(ctx context.Context, id, p string, offset int64, data []byte, final bool, sha1hex, expect string, lint bool) (*Result, int64, error) {
+	params := map[string]any{"id": id, "path": c.full(p), "offset": offset, "final": final, "sha1": sha1hex, "expect": expect, "lint": lint}
 	r, err := c.call(ctx, "upload", params, false, func(w io.Writer) error {
 		_, err := w.Write(data)
 		return err
@@ -503,4 +534,38 @@ func (c *Client) TrashGet(ctx context.Context, id, p string) ([]byte, error) {
 	}
 	defer r.body.Close()
 	return io.ReadAll(r.body)
+}
+
+// Read streams one file starting at offset. fn gets the total file size.
+func (c *Client) Read(ctx context.Context, p string, offset int64, fn func(size int64, r io.Reader) error) error {
+	r, err := c.call(ctx, "read", map[string]any{"path": c.full(p), "offset": offset}, false, nil)
+	if err != nil {
+		return err
+	}
+	defer r.body.Close()
+	var h struct {
+		Size int64 `json:"size"`
+	}
+	if err := json.Unmarshal(r.header, &h); err != nil {
+		return err
+	}
+	return fn(h.Size, r.body)
+}
+
+// Echo sends payload bytes and receives back bytes (sgp probe).
+func (c *Client) Echo(ctx context.Context, payload []byte, back int64) (received int64, got int64, err error) {
+	r, err := c.call(ctx, "echo", map[string]any{"back": back}, false, func(w io.Writer) error {
+		_, err := w.Write(payload)
+		return err
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	defer r.body.Close()
+	var h struct {
+		Received int64 `json:"received"`
+	}
+	json.Unmarshal(r.header, &h)
+	n, err := io.Copy(io.Discard, r.body)
+	return h.Received, n, err
 }

@@ -685,6 +685,25 @@ function sgp_trash_prune($paths)
     }
 }
 
+// sgp_lint checks PHP syntax with the server's own parser. Returns null if
+// fine (or if linting is unavailable), else the error message.
+function sgp_lint($file)
+{
+    if (!function_exists('token_get_all') || !defined('TOKEN_PARSE')) {
+        return null;
+    }
+    $code = @file_get_contents($file);
+    if ($code === false) {
+        return 'cannot read file for lint';
+    }
+    try {
+        token_get_all($code, TOKEN_PARSE);
+    } catch (ParseError $e) {
+        return 'PHP ' . PHP_VERSION . ' syntax error on line ' . $e->getLine() . ': ' . $e->getMessage();
+    }
+    return null;
+}
+
 // sgp_commit atomically replaces $rel with $tmp if the current content matches $expect.
 function sgp_commit($paths, $rel, $abs, $tmp, $expect)
 {
@@ -849,6 +868,7 @@ function op_info($paths, $p, $in, $out)
             'exec' => sgp_func_available('exec'),
             'zlib' => function_exists('deflate_init'),
             'set_time_limit' => sgp_func_available('set_time_limit'),
+            'lint' => function_exists('token_get_all') && defined('TOKEN_PARSE'),
         ),
     ));
     $out->close();
@@ -1044,6 +1064,11 @@ function op_put($paths, $p, $in, $out)
         fclose($fh);
         $in->readExact(strlen(sgp_tar_pad($size)));
         $got = hash_final($ctx);
+        if ($writeOk && $got === $want && !empty($e['pax']['SGP.lint']) && ($lint = sgp_lint($tmp)) !== null) {
+            @unlink($tmp);
+            $results[] = array('path' => $rel, 'status' => 'lint', 'code' => 'lint', 'error' => $lint);
+            continue;
+        }
         if (!$writeOk || $got !== $want) {
             @unlink($tmp);
             $results[] = $writeOk
@@ -1151,6 +1176,12 @@ function op_upload($paths, $p, $in, $out)
         @unlink($tmp);
         throw new SgpError('integrity', 'hash mismatch after upload');
     }
+    if (!empty($p['lint']) && ($lint = sgp_lint($tmp)) !== null) {
+        @unlink($tmp);
+        $out->header(array('ok' => true, 'result' => array('path' => $rel, 'status' => 'lint', 'code' => 'lint', 'error' => $lint)));
+        $out->close();
+        return;
+    }
     $r = sgp_commit($paths, $rel, $abs, $tmp, $expect);
     $r['path'] = $rel;
     $r['hash'] = $got;
@@ -1227,6 +1258,58 @@ function op_mkdir($paths, $p, $in, $out)
         }
     }
     $out->header(array('ok' => true, 'results' => $results));
+    $out->close();
+}
+
+// op_read streams one file from an offset (resumable downloads).
+function op_read($paths, $p, $in, $out)
+{
+    $rel = isset($p['path']) ? (string)$p['path'] : '';
+    $offset = isset($p['offset']) ? max(0, (int)$p['offset']) : 0;
+    $paths->check($rel);
+    $abs = $paths->abs($rel);
+    $st = @lstat($abs);
+    if ($rel === '' || $paths->isReserved($abs) || $st === false || sgp_stat_type($st) !== 'f') {
+        throw new SgpError('missing', 'no such file');
+    }
+    $fh = @fopen($abs, 'rb');
+    if ($fh === false) {
+        throw new SgpError('io', 'cannot open file');
+    }
+    $st = fstat($fh);
+    if ($offset > $st['size']) {
+        throw new SgpError('offset', 'offset beyond end of file');
+    }
+    fseek($fh, $offset);
+    $out->header(array('ok' => true, 'size' => $st['size'], 'mtime' => $st['mtime']));
+    while (!feof($fh)) {
+        $c = fread($fh, 1048576);
+        if ($c === false || $c === '') {
+            break;
+        }
+        $out->write($c);
+    }
+    fclose($fh);
+    $out->close();
+}
+
+// op_echo consumes the payload and sends back `back` bytes (used by sgp probe).
+function op_echo($paths, $p, $in, $out)
+{
+    $ctx = hash_init('sha1');
+    $n = 0;
+    while (($c = $in->read(1048576)) !== '') {
+        hash_update($ctx, $c);
+        $n += strlen($c);
+    }
+    $back = isset($p['back']) ? min(max(0, (int)$p['back']), 268435456) : 0;
+    $out->header(array('ok' => true, 'received' => $n, 'sha1' => hash_final($ctx)));
+    $chunk = random_bytes(65536);
+    while ($back > 0) {
+        $k = min($back, 65536);
+        $out->write($k === 65536 ? $chunk : substr($chunk, 0, $k));
+        $back -= $k;
+    }
     $out->close();
 }
 
@@ -1324,7 +1407,13 @@ function sgp_main()
         sgp_404();
     }
 
-    $stdin = fopen('php://input', 'rb');
+    // Multipart mode (for firewalls that block octet-stream bodies): the
+    // envelope arrives as the uploaded file "f".
+    if (isset($_FILES['f']['tmp_name']) && is_uploaded_file($_FILES['f']['tmp_name'])) {
+        $stdin = fopen($_FILES['f']['tmp_name'], 'rb');
+    } else {
+        $stdin = fopen('php://input', 'rb');
+    }
     try {
         $magic = sgp_read_exact($stdin, 5);
         if (substr($magic, 0, 4) !== 'SGP1') {
@@ -1365,7 +1454,7 @@ function sgp_main()
         $op = isset($hdr['op']) ? (string)$hdr['op'] : '';
         $params = isset($hdr['params']) && is_array($hdr['params']) ? $hdr['params'] : array();
         $in = new SgpIn($req, !empty($hdr['gzip']));
-        $ops = array('info', 'manifest', 'get', 'put', 'upload', 'delete', 'mkdir', 'trash_list', 'trash_get');
+        $ops = array('info', 'manifest', 'get', 'put', 'upload', 'delete', 'mkdir', 'read', 'echo', 'trash_list', 'trash_get');
         if (!in_array($op, $ops, true)) {
             throw new SgpError('op', 'unknown op: ' . $op);
         }

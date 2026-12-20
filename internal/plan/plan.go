@@ -46,12 +46,13 @@ const (
 	Record // both sides agree, only update the state
 	Forget // gone on both sides, drop from the state
 	Skip   // unsupported entry (symlink, special file)
+	Hold   // change not transferred because of the path's mode (informational)
 )
 
 var kindNames = map[Kind]string{
 	Push: "push", Pull: "pull", DeleteRemote: "delete remote", DeleteLocal: "delete local",
 	MkdirRemote: "mkdir remote", MkdirLocal: "mkdir local", RmdirRemote: "rmdir remote", RmdirLocal: "rmdir local",
-	Conflict: "CONFLICT", Record: "record", Forget: "forget", Skip: "skip",
+	Conflict: "CONFLICT", Record: "record", Forget: "forget", Skip: "skip", Hold: "hold",
 }
 
 func (k Kind) String() string { return kindNames[k] }

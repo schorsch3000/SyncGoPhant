@@ -301,6 +301,10 @@ Rules in `.sgp/config.yaml` assign a mode per path:
 
 Ignored paths are fully invisible: not listed, not hashed, not transferred, not deleted.
 
+### Hold
+
+Changes that a mode forbids are shown as `hold` in `status` (e.g. `local change not uploaded (pull-only)`) and never transferred. They are informational, not errors. Conflicts in `pull-only` paths are decided for the remote, in `push-only` paths for the local version.
+
 ### Inspecting
 
 ```
@@ -406,14 +410,15 @@ request / response body:
 | Op | Purpose |
 |---|---|
 | `info` | PHP version, limits (`max_execution_time`, `post_max_size`, `upload_max_filesize`, `memory_limit`), available functions (`exec`, zlib, openssl), helper version, server time |
-| `probe` | WAF / proxy detection: echo bodies of various sizes in both content types, stream N bytes |
 | `manifest` | list files under a prefix with size, mtime, mode, sha1; supports sharding |
 | `get` | stream a tar of the requested paths; single files can start at an offset (resume) |
 | `put` | accept a tar stream, write atomically with compare-and-swap |
 | `upload-begin` / `upload-chunk` / `upload-commit` | chunked upload for large files |
 | `delete` | delete with compare-and-swap; moves to trash instead of unlinking |
 | `mkdir`, `rename`, `chmod` | needed when running without FTP |
-| `lint` | `php -l` on a temp file, if `exec` is available |
+| `read` | stream one file from an offset (resumable downloads) |
+| `echo` | consume a body, send back N bytes (probe) |
+| `trash_list` / `trash_get` | list and fetch versions in the server trash |
 | `journal` | read the server-side journal since a given id |
 | `lock` / `unlock` | advisory locks (multi-user) |
 | `self-update` | replace `sgp.php` safely |
@@ -568,13 +573,14 @@ A file changed within the filesystem's timestamp granularity may keep its mtime 
 
 ## 11. Lint
 
-`php -l` before uploading `.php` files:
+Syntax check before uploading PHP files (`lint.extensions`, default `.php`, `.phtml`):
 
-- `remote`: the helper lints the temp file before rename (needs `exec` on the host; reported by `info`). Uses the server's PHP version, which is the most accurate.
-- `local`: run local `php -l`. The local PHP version may differ from 7.4.
-- `auto`: remote if available, else local if `php` exists, else off with a warning.
+- `remote`: the helper parses the uploaded temp file with `token_get_all($code, TOKEN_PARSE)` before the rename. That is the server's own parser and PHP version, and needs no `exec`. Reported as `features.lint` by `info`.
+- `local`: `php -n -l` on the content. The local PHP version may differ from the server's.
+- `auto` (default): remote if available, else local if `php` exists, else off.
+- `off`, or `--no-lint` per command.
 
-Lint failures abort that file's upload and are reported; other files continue.
+A failing file is not uploaded and is reported with the parser's message and line; other files continue. Parse errors are caught; compile-time errors (e.g. redeclared functions) are not.
 
 ---
 
@@ -622,9 +628,10 @@ zsh and fish show descriptions, e.g. `templates/cart.twig -- conflict (local+rem
 
 Data source:
 
-- Local state and the cached manifest in `.sgp/cache/` are always used.
-- Completion may refresh from the network within `completion.timeout` (default 300 ms). If that runs out, the cache is used, and a background refresh updates it for the next TAB.
-- Local hashing during completion is limited to the stat fast-path, so it stays fast.
+- The local tree is scanned (stat fast path; only changed files are hashed).
+- The remote manifest is fetched within `completion.timeout` (default 300ms, `0` = cache only). If that runs out, the manifest cached by the last full status/sync (`.sgp/cache/manifest.json`) is used, and a detached `sgp __refresh` updates the cache for the next TAB (at most every 30 s).
+- Long candidate lists are collapsed to the next path segment, so big trees complete directory by directory. Changed-file completions include their parent directories.
+- Paths are offered relative to the current directory. The root command is named after the invoked binary, so `syncgophant completion zsh` registers for `syncgophant`.
 
 ---
 
@@ -649,6 +656,12 @@ Some limits are invisible to PHP: proxy or web server body limits (nginx `client
 - Timeout / 504 on manifest or download → more shards, smaller batches.
 - 429 / 503 → reduce parallel workers, exponential backoff.
 - Learned limits expire after a while and are probed upwards again, in case the host changed something.
+
+### Learned limits and request mode
+
+- `.sgp/server.json` caches `info` for 10 minutes and stores what was learned: the request mode (`raw` or `multipart`) and an upload limit if something below PHP's limit rejected requests.
+- On HTTP 413 or a dropped connection while uploading, the batch is split in half and retried; a single file that is too big goes up in chunks of half the size. The failing size is remembered for 7 days.
+- `transfer.request_mode: auto | raw | multipart` overrides the probed mode.
 
 ### WAF detection
 
@@ -720,8 +733,8 @@ Optional, only active when `ftp:` is configured.
    CLI: `init`, `clone`, `status`, `diff`, `pull`, `push`, `sync`, `.sgpignore`, `ignored`, `check-ignore`, `--dry-run`, confirm with all
 2. **Conflicts** (done)
    mine / theirs / 3-way merge (builtin + external), `resolve`, conflict-marker guard, history, server trash, `history`/`restore`
-3. **Comfort**
-   completion (dynamic, with network timeout), rules/modes, `probe`, compression strategy, chunked upload, resumable download, lint
+3. **Comfort** (done)
+   completion (dynamic, network budget with cache fallback and background refresh), rules/modes with `hold`, `rules` command, `probe` with multipart fallback, adaptive upload limits (split on 413), resumable downloads, server-side lint
 4. **Watch**
    inotify + debounce, remote poll, auto-pull, auto-merge, notifications
 5. **Extras**

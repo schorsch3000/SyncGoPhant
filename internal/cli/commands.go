@@ -206,7 +206,7 @@ func newInfoCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			i, err := s.Info(cmd.Context())
+			i, err := s.FreshInfo(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -217,7 +217,7 @@ func newInfoCmd() *cobra.Command {
 			fmt.Printf("limits     post_max_size %s, upload_max_filesize %s, memory_limit %s, max_execution_time %ds\n",
 				limit(i.Limits.PostMaxSize), limit(i.Limits.UploadMaxFilesize),
 				limit(i.Limits.MemoryLimit), i.Limits.MaxExecutionTime)
-			fmt.Printf("features   exec %v, zlib %v, set_time_limit %v\n", i.Features.Exec, i.Features.Zlib, i.Features.SetTimeLimit)
+			fmt.Printf("features   lint %v, zlib %v, exec %v, set_time_limit %v\n", i.Features.Lint, i.Features.Zlib, i.Features.Exec, i.Features.SetTimeLimit)
 			if i.HelperVersion != helper.Version {
 				fmt.Printf("\nhelper version differs from this sgp (%s); re-render and upload it: sgp helper render\n", helper.Version)
 			}

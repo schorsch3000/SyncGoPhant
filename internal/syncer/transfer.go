@@ -15,11 +15,13 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"syncgophant/internal/merge"
 	"syncgophant/internal/plan"
 	"syncgophant/internal/project"
 	"syncgophant/internal/remote"
+	"syncgophant/internal/scan"
 	"syncgophant/internal/state"
 )
 
@@ -146,11 +148,16 @@ func (s *Syncer) pull(ctx context.Context, list []plan.Action, rep *Report) erro
 	}
 	limit := int64(s.P.Config.Transfer.BatchBytes)
 	bs, large := s.batches(list, limit, 1000)
-	for _, a := range large {
-		bs = append(bs, &batch{actions: []plan.Action{a}, bytes: a.Size(), gzip: s.compressible(a.Path)})
-	}
 	prog := newProgress(s, "pull", list)
 	defer prog.done()
+	cleanPartials(tmpDir)
+	err := s.runParallel(ctx, len(large), func(i int) error {
+		s.pullLarge(ctx, large[i], tmpDir, rep, prog)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
 	return s.runParallel(ctx, len(bs), func(i int) error {
 		b := bs[i]
 		want := map[string]plan.Action{}
@@ -207,38 +214,49 @@ func (s *Syncer) receive(a plan.Action, r io.Reader, tmpDir string, rep *Report)
 		rep.problem("pull %s: changed remotely during transfer, run again", a.Path)
 		return nil
 	}
+	var base []byte
+	if head.Len() <= maxBaseSize {
+		base = head.Bytes()
+	}
+	s.finishPull(a, tmp.Name(), got, base, rep)
+	return nil
+}
+
+// finishPull moves a verified download into place and records the state.
+// base is the content for the base copy, nil if too large.
+func (s *Syncer) finishPull(a plan.Action, tmpName, got string, base []byte, rep *Report) {
 	if !s.localUnchanged(a.Path, a.Local) {
 		rep.problem("pull %s: changed locally meanwhile, not overwritten", a.Path)
-		return nil
+		return
 	}
 	if a.Backup {
 		if err := s.backupLocal(a.Path); err != nil {
 			rep.problem("pull %s: cannot keep local version: %v", a.Path, err)
-			return nil
+			return
 		}
 	}
 	dst := s.P.Abs(a.Path)
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		rep.problem("pull %s: %v", a.Path, err)
-		return nil
+		return
 	}
 	mode := os.FileMode(0o644)
 	if st, err := os.Stat(dst); err == nil {
 		mode = st.Mode().Perm()
 	}
-	os.Chmod(tmp.Name(), mode)
-	if err := os.Rename(tmp.Name(), dst); err != nil {
+	os.Chmod(tmpName, mode)
+	if err := os.Rename(tmpName, dst); err != nil {
 		rep.problem("pull %s: %v", a.Path, err)
-		return nil
+		return
 	}
 	st, err := os.Stat(dst)
 	if err != nil {
 		rep.problem("pull %s: %v", a.Path, err)
-		return nil
+		return
 	}
 	stored := false
-	if head.Len() <= maxBaseSize {
-		stored = s.storeBase(a.Path, head.Bytes())
+	if base != nil {
+		stored = s.storeBase(a.Path, base)
 	} else {
 		s.removeBase(a.Path)
 	}
@@ -247,7 +265,6 @@ func (s *Syncer) receive(a plan.Action, r io.Reader, tmpDir string, rep *Report)
 		RemoteMtime: a.Remote.Mtime, RemoteMode: a.Remote.Mode, BaseStored: stored,
 	})
 	rep.ok(plan.Pull)
-	return nil
 }
 
 // limitedBuffer keeps at most max bytes and then stops growing (but keeps
@@ -267,6 +284,8 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 // ---------------------------------------------------------------------------
 // Push
 
+const minUpload = 128 << 10
+
 // uploadLimit returns the max request body size for uploads, derived from
 // the server's PHP limits and the configured upper bound.
 func (s *Syncer) uploadLimit(ctx context.Context) (int64, error) {
@@ -278,7 +297,13 @@ func (s *Syncer) uploadLimit(ctx context.Context) (int64, error) {
 	if pm := info.Limits.PostMaxSize; pm > 0 {
 		limit = min(limit, pm*8/10-64<<10)
 	}
-	return max(limit, 256<<10), nil
+	if um := info.Limits.UploadMaxFilesize; s.C.Multipart && um > 0 {
+		limit = min(limit, um*8/10-64<<10)
+	}
+	if l := s.server.learnedLimit(); l > 0 {
+		limit = min(limit, l*9/10)
+	}
+	return max(limit, minUpload), nil
 }
 
 func (s *Syncer) push(ctx context.Context, list []plan.Action, rep *Report) error {
@@ -359,13 +384,45 @@ func (s *Syncer) pushBatch(ctx context.Context, b *batch, rep *Report, prog *pro
 			rep.problem("push %s: contains conflict markers; resolve them first (or --force-markers)", a.Path)
 			continue
 		}
+		lint := s.lintMode(ctx, rep)
+		if lint == "local" && s.needsLint(a.Path) {
+			if msg := lintLocal(p.data); msg != "" {
+				rep.problem("push %s: %s (not uploaded)", a.Path, msg)
+				continue
+			}
+		}
 		items = append(items, p)
-		files = append(files, remote.PutFile{Path: a.Path, Data: p.data, Expect: expectFor(a)})
+		files = append(files, remote.PutFile{Path: a.Path, Data: p.data, Expect: expectFor(a), Lint: lint == "remote" && s.needsLint(a.Path)})
 	}
 	if len(files) == 0 {
 		return
 	}
-	res, err := s.C.Put(ctx, files, b.gzip)
+	s.putItems(ctx, items, files, b.gzip, rep, prog)
+}
+
+// putItems uploads one batch. If the request is rejected as too large, the
+// batch is split and retried, and the learned limit is remembered.
+func (s *Syncer) putItems(ctx context.Context, items []*pending, files []remote.PutFile, gz bool, rep *Report, prog *progress) {
+	res, err := s.C.Put(ctx, files, gz)
+	if err != nil && ctx.Err() == nil && sizeError(err) {
+		var total int64
+		for _, f := range files {
+			total += int64(len(f.Data))
+		}
+		if total > minUpload {
+			s.server.learnFailure(total)
+			if len(files) > 1 {
+				h := len(files) / 2
+				s.putItems(ctx, items[:h], files[:h], gz, rep, prog)
+				s.putItems(ctx, items[h:], files[h:], gz, rep, prog)
+				return
+			}
+			// A single file too large for one request: upload in chunks.
+			p := items[0]
+			s.pushLarge(ctx, p.action, max(total/2, minUpload), rep, prog)
+			return
+		}
+	}
 	if err != nil {
 		for _, p := range items {
 			rep.problem("push %s: %v", p.action.Path, err)
@@ -401,6 +458,8 @@ func (s *Syncer) pushResult(p *pending, r remote.Result, rep *Report) {
 		rep.ok(plan.Push)
 	case "conflict":
 		rep.problem("push %s: changed remotely since the scan, not overwritten (run status again)", p.action.Path)
+	case "lint":
+		rep.problem("push %s: %s (not uploaded)", p.action.Path, r.Error)
 	default:
 		rep.problem("push %s: %s %s", p.action.Path, r.Code, r.Error)
 	}
@@ -440,8 +499,15 @@ func (s *Syncer) pushLarge(ctx context.Context, a plan.Action, limit int64, rep 
 		if final {
 			sum = hex.EncodeToString(h.Sum(nil))
 		}
-		res, got, err := s.C.UploadChunk(ctx, id, a.Path, offset, buf[:n], final, sum, expectFor(a))
+		lint := final && s.needsLint(a.Path) && s.lintMode(ctx, rep) == "remote"
+		res, got, err := s.C.UploadChunk(ctx, id, a.Path, offset, buf[:n], final, sum, expectFor(a), lint)
 		if err != nil {
+			if ctx.Err() == nil && sizeError(err) && limit > minUpload {
+				s.server.learnFailure(int64(n))
+				f.Close()
+				s.pushLarge(ctx, a, max(limit/2, minUpload), rep, prog)
+				return
+			}
 			rep.problem("push %s: %v", a.Path, err)
 			return
 		}
@@ -466,5 +532,72 @@ func (s *Syncer) pushLarge(ctx context.Context, a plan.Action, limit int64, rep 
 		}
 		s.pushResult(&pending{action: a, size: offset, hash: sum, mtime: mtime}, *res, rep)
 		return
+	}
+}
+
+// pullLarge downloads one big file into a partial file that survives
+// interruptions; the next attempt (also in a later run) resumes from its end.
+func (s *Syncer) pullLarge(ctx context.Context, a plan.Action, tmpDir string, rep *Report, prog *progress) {
+	id := sha1.Sum([]byte(a.Path + "\x00" + a.Remote.Hash))
+	part := filepath.Join(tmpDir, "partial-"+hex.EncodeToString(id[:10]))
+	for attempt := 0; ; attempt++ {
+		f, err := os.OpenFile(part, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			rep.problem("pull %s: %v", a.Path, err)
+			return
+		}
+		st, _ := f.Stat()
+		offset := st.Size()
+		var wrote int64
+		if offset < a.Remote.Size {
+			err = s.C.Read(ctx, a.Path, offset, func(size int64, r io.Reader) error {
+				if size != a.Remote.Size {
+					return errChanged
+				}
+				n, err := io.Copy(f, r)
+				wrote = n
+				prog.add(0, n)
+				return err
+			})
+		}
+		f.Close()
+		if errors.Is(err, errChanged) {
+			os.Remove(part)
+			rep.problem("pull %s: changed remotely during transfer, run again", a.Path)
+			return
+		}
+		if err != nil {
+			if ctx.Err() == nil && wrote > 0 && attempt < 5 {
+				continue // resume
+			}
+			rep.problem("pull %s: %v (partial download kept, run again to resume)", a.Path, err)
+			return
+		}
+		break
+	}
+	got, err := scan.HashFile(part)
+	if err != nil || got != a.Remote.Hash {
+		os.Remove(part)
+		rep.problem("pull %s: changed remotely during transfer, run again", a.Path)
+		return
+	}
+	var base []byte
+	if a.Remote.Size <= maxBaseSize {
+		base, _ = os.ReadFile(part)
+	}
+	s.finishPull(a, part, got, base, rep)
+	os.Remove(part)
+	prog.add(1, 0)
+}
+
+var errChanged = errors.New("changed")
+
+// cleanPartials removes partial downloads older than a week.
+func cleanPartials(dir string) {
+	m, _ := filepath.Glob(filepath.Join(dir, "partial-*"))
+	for _, p := range m {
+		if st, err := os.Stat(p); err == nil && time.Since(st.ModTime()) > 7*24*time.Hour {
+			os.Remove(p)
+		}
 	}
 }

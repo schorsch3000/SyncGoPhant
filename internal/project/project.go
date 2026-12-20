@@ -15,6 +15,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	"syncgophant/internal/ignore"
 	"syncgophant/internal/remote"
 )
 
@@ -78,8 +79,13 @@ type Config struct {
 		Root  string `yaml:"root"`   // project subtree within the helper's jail
 		KeyID string `yaml:"key_id"` // default k1
 	} `yaml:"remote"`
-	Include []string `yaml:"include,omitempty"`
-	Helper  struct {
+	Include []string      `yaml:"include,omitempty"`
+	Rules   []ignore.Rule `yaml:"rules,omitempty"`
+	Lint    struct {
+		PHP        string   `yaml:"php,omitempty"`        // auto | remote | local | off
+		Extensions []string `yaml:"extensions,omitempty"` // default .php .phtml
+	} `yaml:"lint"`
+	Helper struct {
 		Root      string   `yaml:"root,omitempty"` // jail on the server, "" = helper's directory
 		DataDir   string   `yaml:"data_dir"`
 		AllowHTTP bool     `yaml:"allow_http,omitempty"`
@@ -87,9 +93,10 @@ type Config struct {
 	} `yaml:"helper"`
 	Transfer struct {
 		Workers    int    `yaml:"workers,omitempty"`
-		BatchBytes Size   `yaml:"batch_bytes,omitempty"` // upper bound, the server limits are applied too
-		Compress   string `yaml:"compress,omitempty"`    // auto | always | never
-		Timeout    string `yaml:"timeout,omitempty"`     // per request, default 10m
+		BatchBytes Size   `yaml:"batch_bytes,omitempty"`  // upper bound, the server limits are applied too
+		Compress   string `yaml:"compress,omitempty"`     // auto | always | never
+		Timeout    string `yaml:"timeout,omitempty"`      // per request, default 10m
+		Request    string `yaml:"request_mode,omitempty"` // auto | raw | multipart
 	} `yaml:"transfer"`
 	Manifest struct {
 		Shards int `yaml:"shards,omitempty"`
@@ -97,6 +104,9 @@ type Config struct {
 	Merge struct {
 		Tool string `yaml:"tool,omitempty"` // auto | builtin | meld | kdiff3 | vimdiff | code | phpstorm | template
 	} `yaml:"merge"`
+	Completion struct {
+		Timeout string `yaml:"timeout,omitempty"` // network budget, default 300ms; 0 = cache only
+	} `yaml:"completion"`
 	History struct {
 		MaxAge string `yaml:"max_age,omitempty"` // e.g. 30d
 	} `yaml:"history"`
@@ -168,6 +178,12 @@ func (c *Config) applyDefaults() {
 	if c.Transfer.Compress == "" {
 		c.Transfer.Compress = "auto"
 	}
+	if c.Lint.PHP == "" {
+		c.Lint.PHP = "auto"
+	}
+	if len(c.Lint.Extensions) == 0 {
+		c.Lint.Extensions = []string{".php", ".phtml"}
+	}
 	if c.Manifest.Shards <= 0 {
 		c.Manifest.Shards = 4
 	}
@@ -204,6 +220,15 @@ func (p *Project) Rel(cwd, arg string) (string, error) {
 		return "", nil
 	}
 	return filepath.ToSlash(r), nil
+}
+
+// Matcher returns the ignore matcher with the config's mode rules.
+func (p *Project) Matcher() (*ignore.Matcher, error) {
+	m := ignore.New(p.Root)
+	if err := m.SetRules(p.Config.Rules); err != nil {
+		return nil, fmt.Errorf("%s: %w", p.ConfigPath(), err)
+	}
+	return m, nil
 }
 
 // Secret returns the shared secret from $SGP_SECRET or .sgp/secret (base64).

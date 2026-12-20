@@ -23,6 +23,7 @@ type Options struct {
 	Direction    plan.Direction // which side may be written: Up, Down or Both
 	Strategy     Strategy       // conflict handling
 	ForceMarkers bool           // push files containing conflict markers
+	NoLint       bool           // skip the PHP syntax check
 }
 
 // Report collects the outcome of an execution.

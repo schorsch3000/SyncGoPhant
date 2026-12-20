@@ -93,6 +93,7 @@ func addStrategyFlags(cmd *cobra.Command, opts *syncer.Options, withTheirs bool)
 	}
 	f.BoolVar(&sf.merge, "merge", false, "resolve conflicts by 3-way merge (unclean merges are left with markers)")
 	f.BoolVar(&opts.ForceMarkers, "force-markers", false, "push files even if they contain conflict markers")
+	f.BoolVar(&opts.NoLint, "no-lint", false, "upload PHP files without syntax check")
 	cmd.MarkFlagsMutuallyExclusive("mine", "merge")
 	if withTheirs {
 		cmd.MarkFlagsMutuallyExclusive("mine", "theirs", "merge")
@@ -369,7 +370,10 @@ func newCheckIgnoreCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			m := ignore.New(p.Root)
+			m, err := p.Matcher()
+			if err != nil {
+				return err
+			}
 			for i, rel := range rels {
 				isDir := strings.HasSuffix(args[i], "/") || isDirMatch(p.Abs(rel))
 				mt := m.Match(rel, isDir)
