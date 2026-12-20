@@ -11,6 +11,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +45,9 @@ type Syncer struct {
 
 	lintOnce sync.Once
 	lint     string
+
+	// Shards overrides manifest.shards (watch mode uses 1 for small scopes).
+	Shards int
 
 	infoOnce sync.Once
 	info     *remote.Info
@@ -183,20 +188,18 @@ func (s *Syncer) Analyze(ctx context.Context, scope plan.Scope) (*Analysis, erro
 // RemoteTree fetches the remote manifest for scope, filtered by the ignore
 // rules. exclude lists directories the helper should not walk.
 func (s *Syncer) RemoteTree(ctx context.Context, scope plan.Scope, exclude []string) (plan.Tree, error) {
-	prefixes := []string(scope)
-	if len(prefixes) == 0 {
-		prefixes = []string{""}
-	}
+	prefixes := minimalPrefixes(scope)
 	shards := s.P.Config.Manifest.Shards
+	if s.Shards > 0 {
+		shards = s.Shards
+	}
 	type part struct {
-		prefix string
-		shard  int
+		prefixes []string
+		shard    int
 	}
 	var parts []part
-	for _, p := range prefixes {
-		for i := 0; i < shards; i++ {
-			parts = append(parts, part{p, i})
-		}
+	for i := 0; i < shards; i++ {
+		parts = append(parts, part{prefixes, i})
 	}
 	var mu sync.Mutex
 	all := map[string]remote.Entry{}
@@ -211,11 +214,11 @@ func (s *Syncer) RemoteTree(ctx context.Context, scope plan.Scope, exclude []str
 			defer func() { <-sem }()
 			var excl []string
 			for _, e := range exclude {
-				if (plan.Scope{pt.prefix}).Contains(e) && e != pt.prefix {
+				if plan.Scope(pt.prefixes).Contains(e) && !slices.Contains(pt.prefixes, e) {
 					excl = append(excl, e)
 				}
 			}
-			errs[i] = s.C.Manifest(ctx, remote.ManifestOptions{Prefix: pt.prefix, Exclude: excl, Shard: pt.shard, Shards: shards},
+			errs[i] = s.C.Manifest(ctx, remote.ManifestOptions{Prefixes: pt.prefixes, Exclude: excl, Shard: pt.shard, Shards: shards},
 				func(e remote.Entry) error {
 					mu.Lock()
 					all[e.Path] = e
@@ -374,4 +377,25 @@ func (s *Syncer) refreshMtimes(t plan.Tree) {
 	if dirty {
 		s.State.Save()
 	}
+}
+
+// minimalPrefixes removes scope entries contained in others; an empty scope
+// becomes the root.
+func minimalPrefixes(scope plan.Scope) []string {
+	if len(scope) == 0 {
+		return []string{""}
+	}
+	sorted := slices.Clone([]string(scope))
+	sort.Strings(sorted)
+	var out []string
+	for _, p := range sorted {
+		if p == "" {
+			return []string{""}
+		}
+		if len(out) > 0 && (plan.Scope{out[len(out)-1]}).Contains(p) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
 }

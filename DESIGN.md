@@ -587,22 +587,24 @@ A failing file is not uploaded and is reported with the parser's message and lin
 ## 12. Watch mode
 
 ```
-sgp watch [paths]
+sgp watch [paths] [--poll 30s|off] [--debounce 500ms] [--auto-merge true|false|ask] [--no-pull] [--no-notify] [-y]
 ```
 
-- **Local side**: inotify (via fsnotify), one watch per directory, so 21k files are no problem. New directories are added automatically. Check `fs.inotify.max_user_watches` and warn if it is too low.
-- **Debounce** (default 500 ms) per path. Editors save in bursts, via temp files and renames; only the final state counts. Editor temp files are ignored via default ignore rules.
-- On a settled local change:
-  1. Ask the helper for the current remote hash (cheap single-file manifest).
-  2. If remote == base: upload with CAS.
-  3. If remote changed: try a 3-way merge (text, `auto_merge: true`):
-     - clean merge + lint passes → write locally, upload the merge, note in log and history.
-     - otherwise → **do not upload**, mark as conflict, terminal warning + desktop notification (`notify-send`).
-  4. `auto_merge: ask` prompts in the terminal instead.
-- **Remote side**: poll the manifest every `poll` (cheap thanks to the hash cache, and later via journal ids). Remote-only changes are pulled if `auto_pull: true`, otherwise reported.
-- Pull-only rules: pulled, never uploaded. Rules with `watch: false` are skipped by the poller.
-- A status line shows the last action, pending uploads and open conflicts.
-- Warning: auto-merge puts a result live without review. That's why lint is mandatory for auto-merge and the previous remote version is always kept in history for quick undo.
+Defaults come from the `watch:` section of the config.
+
+- **Start**: one full sync of the watch scope with the watch rules below, so watching starts from a consistent state.
+- **Local side**: inotify via fsnotify, one watch per directory (21k files are no problem). Ignored directories and `.sgp/` are not watched. New directories get watched immediately and their content is queued. A warning appears if the directory count gets close to `fs.inotify.max_user_watches`.
+- **Debounce**: events are collected until nothing happened for `debounce`; then exactly the changed paths are synced (one manifest request for all of them, no sharding).
+- **Remote side**: every `poll` interval a full sync of the watch scope runs (cheap thanks to the server's hash cache). It also catches anything the local events missed. Rules with `watch: false` are skipped by the poller.
+- **Remote changes**: pulled if `auto_pull` (default), otherwise reported once per version.
+- **Conflicts** (`auto_merge`):
+  - `true` (default): 3-way merge, applied only if it is clean and the result passes the local PHP syntax check (if `php` is installed). Then it is written locally and uploaded (the server checks syntax again). Otherwise nothing is written or uploaded and a warning appears.
+  - `ask`: interactive prompt, as in `sync`.
+  - `false`: only warn.
+- **Deletes**: confirmed interactively, or propagated with `-y`. Without a terminal and without `-y` they are only reported.
+- **Output**: one timestamped line per action (`push`, `pull`, `merged`, …). Problems are shown, and sent as desktop notifications via `notify-send`, at most once per 10 minutes each.
+- Pulls and merges never overwrite a file that changed after it was scanned; the change is picked up by the next cycle.
+- Auto-merge puts a merged result live without review. The previous remote version is always in the server trash (`sgp history` / `sgp restore`).
 
 ---
 
@@ -735,7 +737,7 @@ Optional, only active when `ftp:` is configured.
    mine / theirs / 3-way merge (builtin + external), `resolve`, conflict-marker guard, history, server trash, `history`/`restore`
 3. **Comfort** (done)
    completion (dynamic, network budget with cache fallback and background refresh), rules/modes with `hold`, `rules` command, `probe` with multipart fallback, adaptive upload limits (split on 413), resumable downloads, server-side lint
-4. **Watch**
+4. **Watch** (done)
    inotify + debounce, remote poll, auto-pull, auto-merge, notifications
 5. **Extras**
    FTP fallback, journal, per-user keys, locks, helper self-update and key rotation, `plan`/`apply`

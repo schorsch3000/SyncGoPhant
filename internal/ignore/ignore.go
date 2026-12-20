@@ -280,6 +280,7 @@ type rule struct {
 	pattern
 	mode   string
 	source string
+	watch  bool
 }
 
 // SetRules installs mode rules. First match wins; a rule matching a
@@ -298,7 +299,7 @@ func (m *Matcher) SetRules(rules []Rule) error {
 		if !ok || p.negate {
 			return fmt.Errorf("rules[%d]: invalid path pattern %q", i, r.Path)
 		}
-		out = append(out, rule{pattern: p, mode: r.Mode, source: fmt.Sprintf("config.yaml rules[%d]", i)})
+		out = append(out, rule{pattern: p, mode: r.Mode, source: fmt.Sprintf("config.yaml rules[%d]", i), watch: r.Watch == nil || *r.Watch})
 	}
 	m.mu.Lock()
 	m.rules = out
@@ -328,6 +329,13 @@ func (m *Matcher) Mode(rel string, isDir bool) (string, int) {
 		}
 	}
 	return ModeSync, -1
+}
+
+// Polled reports whether watch mode polls rel for remote changes (rules
+// with watch: false are skipped).
+func (m *Matcher) Polled(rel string, isDir bool) bool {
+	_, i := m.Mode(rel, isDir)
+	return i < 0 || m.rules[i].watch
 }
 
 // RuleSource describes rule i.

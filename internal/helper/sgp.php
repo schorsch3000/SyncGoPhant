@@ -876,7 +876,9 @@ function op_info($paths, $p, $in, $out)
 
 function op_manifest($paths, $p, $in, $out)
 {
-    $prefix = isset($p['prefix']) ? (string)$p['prefix'] : '';
+    // Several prefixes may be given (watch mode lists just the changed paths).
+    $prefixes = isset($p['prefixes']) ? array_map('strval', (array)$p['prefixes'])
+        : array(isset($p['prefix']) ? (string)$p['prefix'] : '');
     $shard = isset($p['shard']) ? (int)$p['shard'] : 0;
     $shards = isset($p['shards']) ? max(1, (int)$p['shards']) : 1;
     $exclude = array();
@@ -884,12 +886,21 @@ function op_manifest($paths, $p, $in, $out)
         $paths->check((string)$e);
         $exclude[(string)$e] = true;
     }
-    $paths->check($prefix);
+    foreach ($prefixes as $prefix) {
+        $paths->check($prefix);
+    }
     $inShard = function ($rel) use ($shard, $shards) {
         return $shards <= 1 || ((int)sprintf('%u', crc32($rel))) % $shards === $shard;
     };
-    $under = function ($rel) use ($prefix, $exclude) {
-        if ($prefix !== '' && $rel !== $prefix && strpos($rel, $prefix . '/') !== 0) {
+    $under = function ($rel) use ($prefixes, $exclude) {
+        $in = false;
+        foreach ($prefixes as $prefix) {
+            if ($prefix === '' || $rel === $prefix || strpos($rel, $prefix . '/') === 0) {
+                $in = true;
+                break;
+            }
+        }
+        if (!$in) {
             return false;
         }
         foreach ($exclude as $e => $_) {
@@ -923,44 +934,46 @@ function op_manifest($paths, $p, $in, $out)
         $out->write(json_encode($e, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n");
     };
 
-    $abs = $paths->abs($prefix);
-    $st = @lstat($abs);
-    if ($st !== false && !$paths->isReserved($abs) && !isset($exclude[$prefix])) {
-        $t = sgp_stat_type($st);
-        if ($t !== 'd') {
-            $emit($prefix, $abs, $st, $t);
-        } else {
-            $emit($prefix, $abs, $st, 'd');
-            $stack = array($prefix);
-            while ($stack) {
-                $dirRel = array_pop($stack);
-                $dirAbs = $paths->abs($dirRel);
-                $dh = @opendir($dirAbs);
-                if ($dh === false) {
-                    continue;
-                }
-                $names = array();
-                while (($n = readdir($dh)) !== false) {
-                    if ($n !== '.' && $n !== '..') {
-                        $names[] = $n;
-                    }
-                }
-                closedir($dh);
-                foreach ($names as $n) {
-                    $rel = $dirRel === '' ? $n : $dirRel . '/' . $n;
-                    $a = $dirAbs . '/' . $n;
-                    if (isset($exclude[$rel]) || $paths->isReserved($a) || strpos($n, '.sgp-tmp-') !== false) {
+    foreach ($prefixes as $prefix) {
+        $abs = $paths->abs($prefix);
+        $st = @lstat($abs);
+        if ($st !== false && !$paths->isReserved($abs) && !isset($exclude[$prefix])) {
+            $t = sgp_stat_type($st);
+            if ($t !== 'd') {
+                $emit($prefix, $abs, $st, $t);
+            } else {
+                $emit($prefix, $abs, $st, 'd');
+                $stack = array($prefix);
+                while ($stack) {
+                    $dirRel = array_pop($stack);
+                    $dirAbs = $paths->abs($dirRel);
+                    $dh = @opendir($dirAbs);
+                    if ($dh === false) {
                         continue;
                     }
-                    $s = @lstat($a);
-                    if ($s === false) {
-                        continue;
+                    $names = array();
+                    while (($n = readdir($dh)) !== false) {
+                        if ($n !== '.' && $n !== '..') {
+                            $names[] = $n;
+                        }
                     }
-                    $t = sgp_stat_type($s);
-                    if ($t === 'd') {
-                        $stack[] = $rel;
+                    closedir($dh);
+                    foreach ($names as $n) {
+                        $rel = $dirRel === '' ? $n : $dirRel . '/' . $n;
+                        $a = $dirAbs . '/' . $n;
+                        if (isset($exclude[$rel]) || $paths->isReserved($a) || strpos($n, '.sgp-tmp-') !== false) {
+                            continue;
+                        }
+                        $s = @lstat($a);
+                        if ($s === false) {
+                            continue;
+                        }
+                        $t = sgp_stat_type($s);
+                        if ($t === 'd') {
+                            $stack[] = $rel;
+                        }
+                        $emit($rel, $a, $s, $t);
                     }
-                    $emit($rel, $a, $s, $t);
                 }
             }
         }

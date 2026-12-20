@@ -32,13 +32,21 @@ type Report struct {
 	Done     map[plan.Kind]int
 	Problems []string
 	Notes    []string
+	Entries  []Entry
 }
 
 func newReport() *Report { return &Report{Done: map[plan.Kind]int{}} }
 
-func (r *Report) ok(k plan.Kind) {
+// Entry is one completed step.
+type Entry struct {
+	Kind plan.Kind
+	Path string
+}
+
+func (r *Report) ok(k plan.Kind, path string) {
 	r.mu.Lock()
 	r.Done[k]++
+	r.Entries = append(r.Entries, Entry{k, path})
 	r.mu.Unlock()
 }
 
@@ -90,12 +98,12 @@ func (s *Syncer) Execute(ctx context.Context, pl *plan.Plan, opts Options) (*Rep
 
 	for _, a := range byKind[plan.Record] {
 		s.record(a)
-		rep.ok(plan.Record)
+		rep.ok(plan.Record, a.Path)
 	}
 	for _, a := range byKind[plan.Forget] {
 		s.State.Delete(a.Path)
 		s.removeBase(a.Path)
-		rep.ok(plan.Forget)
+		rep.ok(plan.Forget, a.Path)
 	}
 
 	s.mkdirLocal(byKind[plan.MkdirLocal], rep)
@@ -189,7 +197,7 @@ func (s *Syncer) mkdirLocal(list []plan.Action, rep *Report) {
 			continue
 		}
 		s.State.Set(a.Path, &state.File{Type: "dir", RemoteMode: a.Remote.Mode})
-		rep.ok(a.Kind)
+		rep.ok(a.Kind, a.Path)
 	}
 }
 
@@ -210,7 +218,7 @@ func (s *Syncer) mkdirRemote(ctx context.Context, list []plan.Action, rep *Repor
 	for _, r := range res {
 		if r.Status == "ok" || r.Status == "exists" {
 			s.State.Set(r.Path, &state.File{Type: "dir", RemoteMode: r.Mode})
-			rep.ok(plan.MkdirRemote)
+			rep.ok(plan.MkdirRemote, r.Path)
 		} else {
 			rep.problem("mkdir remote %s: %s %s", r.Path, r.Status, r.Error)
 		}
@@ -304,7 +312,7 @@ func (s *Syncer) deleteLocal(list []plan.Action, rep *Report) {
 		}
 		s.State.Delete(a.Path)
 		s.removeBase(a.Path)
-		rep.ok(a.Kind)
+		rep.ok(a.Kind, a.Path)
 	}
 }
 
@@ -326,7 +334,7 @@ func (s *Syncer) deleteRemote(ctx context.Context, list []plan.Action, rep *Repo
 		case "ok", "missing":
 			s.State.Delete(r.Path)
 			s.removeBase(r.Path)
-			rep.ok(plan.DeleteRemote)
+			rep.ok(plan.DeleteRemote, r.Path)
 		case "conflict":
 			rep.problem("not deleted remotely, changed meanwhile: %s", r.Path)
 		default:
@@ -350,7 +358,7 @@ func (s *Syncer) rmdirLocal(list []plan.Action, rep *Report) {
 			continue
 		}
 		s.State.Delete(a.Path)
-		rep.ok(a.Kind)
+		rep.ok(a.Kind, a.Path)
 	}
 }
 
@@ -372,7 +380,7 @@ func (s *Syncer) rmdirRemote(ctx context.Context, list []plan.Action, rep *Repor
 		switch r.Status {
 		case "ok", "missing":
 			s.State.Delete(r.Path)
-			rep.ok(plan.RmdirRemote)
+			rep.ok(plan.RmdirRemote, r.Path)
 		default:
 			rep.problem("rmdir remote %s: %s %s", r.Path, r.Status, r.Error)
 		}

@@ -264,7 +264,7 @@ func (s *Syncer) finishPull(a plan.Action, tmpName, got string, base []byte, rep
 		Hash: got, Size: st.Size(), LocalMtime: st.ModTime().UnixNano(),
 		RemoteMtime: a.Remote.Mtime, RemoteMode: a.Remote.Mode, BaseStored: stored,
 	})
-	rep.ok(plan.Pull)
+	rep.ok(plan.Pull, a.Path)
 }
 
 // limitedBuffer keeps at most max bytes and then stops growing (but keeps
@@ -455,7 +455,7 @@ func (s *Syncer) pushResult(p *pending, r remote.Result, rep *Report) {
 		if p.data == nil {
 			s.removeBase(p.action.Path)
 		}
-		rep.ok(plan.Push)
+		rep.ok(plan.Push, p.action.Path)
 	case "conflict":
 		rep.problem("push %s: changed remotely since the scan, not overwritten (run status again)", p.action.Path)
 	case "lint":

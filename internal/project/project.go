@@ -104,6 +104,13 @@ type Config struct {
 	Merge struct {
 		Tool string `yaml:"tool,omitempty"` // auto | builtin | meld | kdiff3 | vimdiff | code | phpstorm | template
 	} `yaml:"merge"`
+	Watch struct {
+		Debounce  string `yaml:"debounce,omitempty"`   // default 500ms
+		Poll      string `yaml:"poll,omitempty"`       // remote poll interval, default 30s
+		AutoPull  *bool  `yaml:"auto_pull,omitempty"`  // default true
+		AutoMerge string `yaml:"auto_merge,omitempty"` // true (default) | false | ask
+		Notify    *bool  `yaml:"notify,omitempty"`     // desktop notifications, default true
+	} `yaml:"watch"`
 	Completion struct {
 		Timeout string `yaml:"timeout,omitempty"` // network budget, default 300ms; 0 = cache only
 	} `yaml:"completion"`

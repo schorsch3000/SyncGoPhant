@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -68,7 +69,7 @@ remote change unknowingly.`,
 		newInitCmd(), newCloneCmd(), newInfoCmd(),
 		newStatusCmd(), newDiffCmd(),
 		newSyncCmd("pull"), newSyncCmd("push"), newSyncCmd("sync"),
-		newResolveCmd(), newHistoryCmd(), newRestoreCmd(),
+		newResolveCmd(), newHistoryCmd(), newRestoreCmd(), newWatchCmd(),
 		newIgnoredCmd(), newCheckIgnoreCmd(),
 		newHelperCmd(), newProbeCmd(), newRulesCmd(), newRefreshCmd(),
 	)
@@ -133,4 +134,12 @@ func relArgs(p *project.Project, args []string) ([]string, error) {
 		out = append(out, r)
 	}
 	return out, nil
+}
+
+// parseDurationOff parses a duration; "off" and "0" mean disabled.
+func parseDurationOff(v string) (time.Duration, error) {
+	if v == "off" || v == "0" {
+		return 0, nil
+	}
+	return time.ParseDuration(v)
 }

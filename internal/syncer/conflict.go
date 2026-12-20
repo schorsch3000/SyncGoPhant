@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -21,12 +22,15 @@ import (
 type Strategy int
 
 const (
-	Ask    Strategy = iota // prompt if interactive, else skip
-	Skip                   // leave conflicts alone
-	Mine                   // local version wins
-	Theirs                 // remote version wins
-	Merge                  // 3-way merge, skip if not clean
+	Ask       Strategy = iota // prompt if interactive, else skip
+	Skip                      // leave conflicts alone
+	Mine                      // local version wins
+	Theirs                    // remote version wins
+	Merge                     // 3-way merge, unclean results are written with markers
+	AutoMerge                 // 3-way merge only if clean (and lint passes), else leave the conflict
 )
+
+var errNotClean = errors.New("changed on both sides; automatic merge not possible (conflicting lines), not uploaded")
 
 // conflictCase classifies a conflict.
 type conflictCase int
@@ -104,7 +108,7 @@ func (s *Syncer) resolveConflicts(ctx context.Context, list []plan.Action, opts 
 				continue
 			}
 			if err == nil && strategy != Skip {
-				rep.ok(plan.Conflict)
+				rep.ok(plan.Conflict, a.Path)
 			}
 			out = append(out, acts...)
 			break
@@ -220,7 +224,12 @@ func (s *Syncer) applyStrategy(ctx context.Context, a plan.Action, c conflictCas
 		if c != caseBoth {
 			return nil, false, errors.New("merge needs the file on both sides")
 		}
-		return s.mergeConflict(ctx, a, st == strategyTool, opts, rep)
+		return s.mergeConflict(ctx, a, st == strategyTool, false, opts, rep)
+	case AutoMerge:
+		if c != caseBoth {
+			return nil, false, errors.New(a.Reason + "; needs manual resolution (sgp resolve)")
+		}
+		return s.mergeConflict(ctx, a, false, true, opts, rep)
 	}
 	return nil, false, fmt.Errorf("unsupported choice")
 }
@@ -306,7 +315,9 @@ func (s *Syncer) keepMine(ctx context.Context, a plan.Action, c conflictCase, re
 // mergeConflict merges local and remote. A clean result is written locally
 // and pushed if the direction allows; a result with conflicts is written
 // with markers for manual editing.
-func (s *Syncer) mergeConflict(ctx context.Context, a plan.Action, toolOnly bool, opts Options, rep *Report) ([]plan.Action, bool, error) {
+// With cleanOnly, nothing is written unless the merge is clean and passes
+// the local PHP syntax check (if available).
+func (s *Syncer) mergeConflict(ctx context.Context, a plan.Action, toolOnly, cleanOnly bool, opts Options, rep *Report) ([]plan.Action, bool, error) {
 	local, err := s.readLocal(a)
 	if err != nil {
 		return nil, false, err
@@ -323,8 +334,20 @@ func (s *Syncer) mergeConflict(ctx context.Context, a plan.Action, toolOnly bool
 	if err != nil {
 		return nil, false, err
 	}
+	if cleanOnly {
+		if conflicts {
+			return nil, false, errNotClean
+		}
+		if s.needsLint(a.Path) && s.lintMode(ctx, rep) != "off" {
+			if _, err := exec.LookPath("php"); err == nil {
+				if msg := lintLocal(merged); msg != "" {
+					return nil, false, errors.New("automatic merge result fails the syntax check, not applied: " + msg)
+				}
+			}
+		}
+	}
 	tool := merge.Command(s.P.Config.Merge.Tool)
-	if tool != "" && (toolOnly || conflicts) && s.TTY {
+	if tool != "" && !cleanOnly && (toolOnly || conflicts) && s.TTY {
 		fmt.Fprintf(s.Err, "starting merge tool for %s ...\n", a.Path)
 		out, err := merge.RunTool(tool, a.Path, local, base, remoteData, merged)
 		if err != nil {

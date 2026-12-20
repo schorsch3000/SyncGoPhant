@@ -286,10 +286,11 @@ func (c *Client) Info(ctx context.Context) (*Info, error) {
 
 // ManifestOptions select a part of the remote tree.
 type ManifestOptions struct {
-	Prefix  string   // project-relative; "" = whole project
-	Exclude []string // project-relative directories to skip entirely
-	Shard   int
-	Shards  int
+	Prefix   string   // project-relative; "" = whole project
+	Prefixes []string // several prefixes instead of Prefix
+	Exclude  []string // project-relative directories to skip entirely
+	Shard    int
+	Shards   int
 }
 
 // Manifest lists remote entries. fn is called for every entry with a
@@ -302,6 +303,13 @@ func (c *Client) Manifest(ctx context.Context, opts ManifestOptions, fn func(Ent
 	params := map[string]any{
 		"prefix": c.full(opts.Prefix), "exclude": excl,
 		"shard": opts.Shard, "shards": max(opts.Shards, 1), "gzip": true,
+	}
+	if len(opts.Prefixes) > 0 {
+		pre := make([]string, len(opts.Prefixes))
+		for i, p := range opts.Prefixes {
+			pre[i] = c.full(p)
+		}
+		params["prefixes"] = pre
 	}
 	r, err := c.call(ctx, "manifest", params, false, nil)
 	if err != nil {
