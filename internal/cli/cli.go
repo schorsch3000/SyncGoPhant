@@ -1,0 +1,124 @@
+// Package cli implements the sgp command line.
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/spf13/cobra"
+	"golang.org/x/term"
+
+	"syncgophant/internal/project"
+	"syncgophant/internal/syncer"
+)
+
+// Version is set at build time.
+var Version = "dev"
+
+type globals struct {
+	dir     string
+	verbose bool
+	noColor bool
+}
+
+var g globals
+
+// errSilent signals a failure that was already reported.
+var errSilent = errors.New("")
+
+// Execute runs the CLI and returns the exit code.
+func Execute() int {
+	root := newRoot()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := root.ExecuteContext(ctx); err != nil {
+		if err != errSilent {
+			fmt.Fprintln(os.Stderr, "error:", err)
+		}
+		return 1
+	}
+	return 0
+}
+
+func newRoot() *cobra.Command {
+	root := &cobra.Command{
+		Use:   "sgp",
+		Short: "SyncGoPhant: sync a working copy with a webspace via a PHP helper",
+		Long: `SyncGoPhant (sgp) keeps a local working copy in sync with a webspace.
+It detects changes on both sides since the last sync and never overwrites a
+remote change unknowingly.`,
+		Version:       Version,
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		PersistentPreRun: func(cmd *cobra.Command, args []string) {
+			syncer.Color = !g.noColor && os.Getenv("NO_COLOR") == "" && isTerminal(os.Stdout)
+		},
+	}
+	pf := root.PersistentFlags()
+	pf.StringVarP(&g.dir, "dir", "C", "", "run as if started in `dir`")
+	pf.BoolVarP(&g.verbose, "verbose", "v", false, "show more detail")
+	pf.BoolVar(&g.noColor, "no-color", false, "disable colors")
+
+	root.AddCommand(
+		newInitCmd(), newCloneCmd(), newInfoCmd(),
+		newStatusCmd(), newDiffCmd(),
+		newSyncCmd("pull"), newSyncCmd("push"), newSyncCmd("sync"),
+		newIgnoredCmd(), newCheckIgnoreCmd(),
+		newHelperCmd(),
+	)
+	return root
+}
+
+func isTerminal(f *os.File) bool { return term.IsTerminal(int(f.Fd())) }
+
+// cwd returns the directory to start from.
+func cwd() (string, error) {
+	if g.dir != "" {
+		return g.dir, nil
+	}
+	return os.Getwd()
+}
+
+func loadProject() (*project.Project, error) {
+	d, err := cwd()
+	if err != nil {
+		return nil, err
+	}
+	return project.Find(d)
+}
+
+func openSyncer() (*syncer.Syncer, error) {
+	p, err := loadProject()
+	if err != nil {
+		return nil, err
+	}
+	s, err := syncer.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	s.Verbose = g.verbose
+	s.TTY = isTerminal(os.Stdin)
+	s.Progress = isTerminal(os.Stderr)
+	return s, nil
+}
+
+// relArgs converts user paths to project-relative paths.
+func relArgs(p *project.Project, args []string) ([]string, error) {
+	d, err := cwd()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(args))
+	for _, a := range args {
+		r, err := p.Rel(d, a)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}

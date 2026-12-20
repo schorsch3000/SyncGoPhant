@@ -1,0 +1,463 @@
+// Package remote talks to the PHP helper.
+//
+// Paths passed to and returned from Client methods are relative to the
+// project's remote root (Client.Root), which itself is relative to the
+// helper's jail.
+package remote
+
+import (
+	"archive/tar"
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha1"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"path"
+	"strings"
+	"time"
+
+	"syncgophant/internal/envelope"
+)
+
+// Expect values for compare-and-swap writes.
+const (
+	ExpectAbsent = "-" // target must not exist
+	ExpectAny    = "*" // overwrite whatever is there
+)
+
+// Client is a helper client.
+type Client struct {
+	URL    string
+	KeyID  string
+	Secret []byte
+	Root   string // project subtree within the helper jail, "" = whole jail
+	HTTP   *http.Client
+}
+
+// Error is an error reported by the helper.
+type Error struct {
+	Code    string
+	Message string
+}
+
+func (e *Error) Error() string { return fmt.Sprintf("helper: %s (%s)", e.Message, e.Code) }
+
+// Info describes the server.
+type Info struct {
+	HelperVersion string `json:"helper_version"`
+	Protocol      int    `json:"protocol"`
+	PHPVersion    string `json:"php_version"`
+	OS            string `json:"os"`
+	Server        string `json:"server"`
+	Time          int64  `json:"time"`
+	Root          string `json:"root"`
+	Limits        struct {
+		PostMaxSize       int64 `json:"post_max_size"`
+		UploadMaxFilesize int64 `json:"upload_max_filesize"`
+		MemoryLimit       int64 `json:"memory_limit"`
+		MaxExecutionTime  int   `json:"max_execution_time"`
+		MaxInputTime      int   `json:"max_input_time"`
+	} `json:"limits"`
+	Features struct {
+		Exec         bool `json:"exec"`
+		Zlib         bool `json:"zlib"`
+		SetTimeLimit bool `json:"set_time_limit"`
+	} `json:"features"`
+}
+
+// Entry is one manifest entry.
+type Entry struct {
+	Path  string `json:"p"`
+	Type  string `json:"t"` // f, d, l (symlink), o (other), e (unreadable)
+	Size  int64  `json:"s"`
+	Mtime int64  `json:"m"`
+	Mode  string `json:"o"`
+	Hash  string `json:"h"`
+}
+
+// Result is the per-path outcome of a write operation.
+type Result struct {
+	Path    string `json:"path"`
+	Status  string `json:"status"` // ok, conflict, missing, exists, not-empty, error
+	Current string `json:"current"`
+	Hash    string `json:"hash"`
+	Size    int64  `json:"size"`
+	Mtime   int64  `json:"mtime"`
+	Mode    string `json:"mode"`
+	Code    string `json:"code"`
+	Error   string `json:"error"`
+}
+
+type response struct {
+	header json.RawMessage
+	body   io.ReadCloser
+}
+
+func (c *Client) httpClient() *http.Client {
+	if c.HTTP != nil {
+		return c.HTTP
+	}
+	return http.DefaultClient
+}
+
+// full maps a project path to a helper path.
+func (c *Client) full(p string) string {
+	if c.Root == "" {
+		return p
+	}
+	if p == "" {
+		return c.Root
+	}
+	return c.Root + "/" + p
+}
+
+// rel maps a helper path back to a project path. ok is false outside Root.
+func (c *Client) rel(p string) (string, bool) {
+	if c.Root == "" {
+		return p, true
+	}
+	if p == c.Root {
+		return "", true
+	}
+	if strings.HasPrefix(p, c.Root+"/") {
+		return p[len(c.Root)+1:], true
+	}
+	return "", false
+}
+
+// call sends one request. payload may be nil. The returned body must be closed.
+func (c *Client) call(ctx context.Context, op string, params any, gzipPayload bool, payload func(io.Writer) error) (*response, error) {
+	salt := envelope.NewSalt()
+	var body bytes.Buffer
+	s, err := envelope.NewSealer(&body, c.Secret, c.KeyID, salt, envelope.InfoRequest)
+	if err != nil {
+		return nil, err
+	}
+	hdr := map[string]any{"op": op, "time": time.Now().Unix(), "params": params}
+	if gzipPayload {
+		hdr["gzip"] = true
+	}
+	if err := s.WriteJSON(hdr); err != nil {
+		return nil, err
+	}
+	w := s.Writer()
+	if payload != nil {
+		var pw io.Writer = w
+		var gz *gzip.Writer
+		if gzipPayload {
+			gz, _ = gzip.NewWriterLevel(w, 2)
+			pw = gz
+		}
+		if err := payload(pw); err != nil {
+			return nil, err
+		}
+		if gz != nil {
+			if err := gz.Close(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.URL, bytes.NewReader(body.Bytes()))
+	if err != nil {
+		return nil, err
+	}
+	req.ContentLength = int64(body.Len())
+	req.Header.Set("Content-Type", "application/octet-stream")
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			resp.Body.Close()
+		}
+	}()
+
+	br := bufio.NewReaderSize(resp.Body, 64<<10)
+	peek, _ := br.Peek(14)
+	switch {
+	case string(peek) == "SGP-NO-OPENSSL":
+		return nil, errors.New("helper: PHP extension openssl is missing on the server")
+	case resp.StatusCode == http.StatusNotFound:
+		return nil, errors.New("helper rejected the request (404): wrong URL, wrong secret, or plain HTTP not allowed")
+	case resp.StatusCode != http.StatusOK || !bytes.HasPrefix(peek, []byte(envelope.Magic)):
+		snippet, _ := br.Peek(200)
+		return nil, fmt.Errorf("unexpected response from server (HTTP %d, not from the helper; WAF or proxy?): %q",
+			resp.StatusCode, strings.TrimSpace(string(snippet)))
+	}
+
+	keyID, rsalt, pre, err := envelope.ReadPreamble(br)
+	if err != nil {
+		return nil, err
+	}
+	if keyID != c.KeyID || !bytes.Equal(rsalt, salt) {
+		return nil, errors.New("helper: response does not match request")
+	}
+	o, err := envelope.NewOpener(br, c.Secret, salt, pre, envelope.InfoResponse)
+	if err != nil {
+		return nil, err
+	}
+	var raw json.RawMessage
+	if err := o.ReadJSON(&raw); err != nil {
+		return nil, fmt.Errorf("helper response: %w", err)
+	}
+	var st struct {
+		OK    bool   `json:"ok"`
+		Code  string `json:"code"`
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return nil, err
+	}
+	if !st.OK {
+		return nil, &Error{Code: st.Code, Message: st.Error}
+	}
+	ok = true
+	return &response{header: raw, body: readCloser{o, resp.Body}}, nil
+}
+
+type readCloser struct {
+	io.Reader
+	io.Closer
+}
+
+// simple performs a call without payload whose response has no payload.
+func (c *Client) simple(ctx context.Context, op string, params any, out any) error {
+	r, err := c.call(ctx, op, params, false, nil)
+	if err != nil {
+		return err
+	}
+	defer r.body.Close()
+	if _, err := io.Copy(io.Discard, r.body); err != nil {
+		return err
+	}
+	if out != nil {
+		return json.Unmarshal(r.header, out)
+	}
+	return nil
+}
+
+// Info returns server information.
+func (c *Client) Info(ctx context.Context) (*Info, error) {
+	var info Info
+	if err := c.simple(ctx, "info", map[string]any{}, &info); err != nil {
+		return nil, err
+	}
+	return &info, nil
+}
+
+// ManifestOptions select a part of the remote tree.
+type ManifestOptions struct {
+	Prefix  string   // project-relative; "" = whole project
+	Exclude []string // project-relative directories to skip entirely
+	Shard   int
+	Shards  int
+}
+
+// Manifest lists remote entries. fn is called for every entry with a
+// project-relative path; the project root itself is not reported.
+func (c *Client) Manifest(ctx context.Context, opts ManifestOptions, fn func(Entry) error) error {
+	excl := make([]string, len(opts.Exclude))
+	for i, e := range opts.Exclude {
+		excl[i] = c.full(e)
+	}
+	params := map[string]any{
+		"prefix": c.full(opts.Prefix), "exclude": excl,
+		"shard": opts.Shard, "shards": max(opts.Shards, 1), "gzip": true,
+	}
+	r, err := c.call(ctx, "manifest", params, false, nil)
+	if err != nil {
+		return err
+	}
+	defer r.body.Close()
+	gz, err := gzip.NewReader(r.body)
+	if err != nil {
+		return fmt.Errorf("manifest: %w", err)
+	}
+	sc := bufio.NewScanner(gz)
+	sc.Buffer(make([]byte, 64<<10), 16<<20)
+	for sc.Scan() {
+		var e Entry
+		if err := json.Unmarshal(sc.Bytes(), &e); err != nil {
+			return fmt.Errorf("manifest: %w", err)
+		}
+		p, ok := c.rel(e.Path)
+		if !ok || p == "" {
+			continue
+		}
+		e.Path = p
+		if err := fn(e); err != nil {
+			return err
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return fmt.Errorf("manifest: %w", err)
+	}
+	return nil
+}
+
+// Get downloads files. fn is called for every file that still exists, with
+// its content. Files that vanished are silently missing.
+func (c *Client) Get(ctx context.Context, paths []string, compress bool, fn func(path string, size int64, mode int64, r io.Reader) error) error {
+	full := make([]string, len(paths))
+	for i, p := range paths {
+		full[i] = c.full(p)
+	}
+	r, err := c.call(ctx, "get", map[string]any{"paths": full, "gzip": compress}, false, nil)
+	if err != nil {
+		return err
+	}
+	defer r.body.Close()
+	var src io.Reader = r.body
+	if compress {
+		gz, err := gzip.NewReader(r.body)
+		if err != nil {
+			return fmt.Errorf("get: %w", err)
+		}
+		src = gz
+	}
+	tr := tar.NewReader(src)
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("get: %w", err)
+		}
+		p, ok := c.rel(h.Name)
+		if !ok {
+			return fmt.Errorf("get: unexpected path %q", h.Name)
+		}
+		if err := fn(p, h.Size, h.Mode, tr); err != nil {
+			return err
+		}
+	}
+}
+
+// PutFile is one file to upload.
+type PutFile struct {
+	Path   string
+	Data   []byte
+	Expect string // hash, ExpectAbsent or ExpectAny
+}
+
+// Put uploads files in one request. Every file is checked against Expect on
+// the server right before it is replaced.
+func (c *Client) Put(ctx context.Context, files []PutFile, compress bool) ([]Result, error) {
+	r, err := c.call(ctx, "put", map[string]any{}, compress, func(w io.Writer) error {
+		tw := tar.NewWriter(w)
+		now := time.Now().Truncate(time.Second)
+		for _, f := range files {
+			sum := sha1.Sum(f.Data)
+			h := &tar.Header{
+				Typeflag: tar.TypeReg, Name: c.full(f.Path), Size: int64(len(f.Data)),
+				Mode: 0o644, ModTime: now, Format: tar.FormatPAX,
+				PAXRecords: map[string]string{"SGP.expect": f.Expect, "SGP.sha1": hex.EncodeToString(sum[:])},
+			}
+			if err := tw.WriteHeader(h); err != nil {
+				return err
+			}
+			if _, err := tw.Write(f.Data); err != nil {
+				return err
+			}
+		}
+		return tw.Close()
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer r.body.Close()
+	io.Copy(io.Discard, r.body)
+	return c.results(r.header)
+}
+
+func (c *Client) results(raw json.RawMessage) ([]Result, error) {
+	var out struct {
+		Results []Result `json:"results"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	for i := range out.Results {
+		if p, ok := c.rel(out.Results[i].Path); ok {
+			out.Results[i].Path = p
+		}
+	}
+	return out.Results, nil
+}
+
+// UploadChunk sends one chunk of a large file. On the final chunk the file is
+// committed with compare-and-swap and the result is returned.
+func (c *Client) UploadChunk(ctx context.Context, id, p string, offset int64, data []byte, final bool, sha1hex, expect string) (*Result, int64, error) {
+	params := map[string]any{"id": id, "path": c.full(p), "offset": offset, "final": final, "sha1": sha1hex, "expect": expect}
+	r, err := c.call(ctx, "upload", params, false, func(w io.Writer) error {
+		_, err := w.Write(data)
+		return err
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	defer r.body.Close()
+	io.Copy(io.Discard, r.body)
+	var out struct {
+		Offset int64   `json:"offset"`
+		Result *Result `json:"result"`
+	}
+	if err := json.Unmarshal(r.header, &out); err != nil {
+		return nil, 0, err
+	}
+	if out.Result != nil {
+		out.Result.Path = p
+	}
+	return out.Result, out.Offset, nil
+}
+
+// DeleteItem is one path to delete. Files need Expect; directories are only
+// removed when empty.
+type DeleteItem struct {
+	Path   string
+	Dir    bool
+	Expect string
+}
+
+// Delete removes files and empty directories.
+func (c *Client) Delete(ctx context.Context, items []DeleteItem) ([]Result, error) {
+	list := make([]map[string]string, len(items))
+	for i, it := range items {
+		t := "f"
+		if it.Dir {
+			t = "d"
+		}
+		list[i] = map[string]string{"path": c.full(it.Path), "type": t, "expect": it.Expect}
+	}
+	var raw json.RawMessage
+	if err := c.simple(ctx, "delete", map[string]any{"items": list}, &raw); err != nil {
+		return nil, err
+	}
+	return c.results(raw)
+}
+
+// Mkdir creates directories including parents.
+func (c *Client) Mkdir(ctx context.Context, paths []string) ([]Result, error) {
+	full := make([]string, len(paths))
+	for i, p := range paths {
+		full[i] = c.full(path.Clean(p))
+	}
+	var raw json.RawMessage
+	if err := c.simple(ctx, "mkdir", map[string]any{"paths": full}, &raw); err != nil {
+		return nil, err
+	}
+	return c.results(raw)
+}

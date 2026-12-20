@@ -1,0 +1,721 @@
+# SyncGoPhant (`sgp`)
+
+> Sync + Go + elePHPant. Sounds like *sycophant*: it does whatever the server tells it to — unless it would overwrite someone's work.
+
+SyncGoPhant keeps a local working copy of (a subtree of) a shared webspace in sync with the server. It detects changes on both sides since the last sync, uploads and downloads them, and refuses to silently overwrite files that changed on both sides — offering *mine*, *theirs* or a 3-way merge instead.
+
+It consists of two parts:
+
+- **`sgp`** — a Go CLI on the developer's machine (Linux).
+- **`sgp.php`** — a small PHP helper deployed on the webspace that does listing, hashing and file transfer over HTTPS.
+
+FTP is an optional fallback transport, never required.
+
+---
+
+## 1. Goals and non-goals
+
+### Goals
+
+- Fast status for ~21,000 files (target: well under 5 s for a no-change status).
+- Fast transfer of many small files (batched, streamed) and safe transfer of large files (chunked, resumable).
+- Correct three-way change detection: never overwrite a remote change unknowingly.
+- Conflict handling: mine / theirs / 3-way merge, per file or for all.
+- Work on a partial tree of the webspace, and narrow further per command.
+- `.sgpignore` with gitignore semantics plus per-path sync modes.
+- Dry-run for every mutating command.
+- Watch mode: upload local changes live, warn about (or auto-merge) concurrent remote changes.
+- Excellent shell completion.
+- Prepared for multiple users later (journal, advisory locks).
+
+### Non-goals (for now)
+
+- Windows and macOS support (Linux only; nothing should make a later port impossible).
+- Full version control. Use git locally if you want history; `sgp` only keeps a small safety history.
+- Syncing outside the configured root.
+
+---
+
+## 2. Naming and files
+
+| What | Name |
+|---|---|
+| Project | SyncGoPhant |
+| Binary | `sgp` (primary), `syncgophant` (symlink) |
+| Go module | `syncgophant` |
+| Config | `.sgp/config.yaml` |
+| Ignore file (local root) | `.sgpignore` |
+| Local state dir | `.sgp/` |
+| Server helper | `sgp.php` |
+| Server data dir | configurable, default `.sgp-data/` next to the helper, ideally outside the docroot |
+
+### Local layout
+
+```
+project/
+├── .sgpignore          # ignore rules, gitignore syntax
+├── .sgp/
+│   ├── config.yaml     # config (no secrets), may be a symlink
+│   ├── state.json      # last-sync state per file
+│   ├── secret          # shared secret (0600), unless using env/keyring
+│   ├── base/           # content of text files at last sync (for 3-way merge)
+│   ├── history/        # remote versions we overwrote, and local versions we replaced
+│   ├── cache/          # cached remote manifest (used by completion and offline status)
+│   └── log             # local operation log
+└── ... working copy ...
+```
+
+`.sgp/` is always ignored for syncing.
+
+### Working copy discovery
+
+Like git: each project directory is one working copy with its own config, so different projects can point to different hosts.
+
+- `sgp` searches from the current directory upwards for a `.sgp/` directory. The first one found is the working copy root.
+- Override with `-C <dir>` or `$SGP_DIR`.
+- Path arguments are relative to the current directory, not the root. `cd src && sgp push lib/` means `src/lib/`.
+- Without path arguments, commands act on the whole working copy (like `git status`). `sgp status .` narrows to the current directory.
+- Nested working copies: the nearest `.sgp/` wins. An outer working copy automatically ignores any subdirectory that contains its own `.sgp/`.
+
+---
+
+## 3. Architecture
+
+```
+┌──────────────────────── local (Linux) ────────────────────────┐        ┌──────────── webspace ────────────┐
+│                                                                │        │                                  │
+│  sgp CLI (cobra)                                               │        │  sgp.php (PHP 7.4+)              │
+│   ├─ config / ignore / rules                                   │ HTTPS  │   ├─ envelope (AES-256-GCM)      │
+│   ├─ local scanner (stat fast-path + sha1)                     │◄──────►│   ├─ info / probe                │
+│   ├─ planner  (base × local × remote → plan)                   │        │   ├─ manifest (hash cache, shards)│
+│   ├─ executor (batches, parallel workers, confirm, dry-run)    │        │   ├─ get  (tar stream, resume)   │
+│   ├─ merge    (git merge-file / external tool)                 │        │   ├─ put  (tar stream, CAS)      │
+│   ├─ watcher  (inotify + debounce, remote poll)                │        │   ├─ chunked upload              │
+│   └─ transport                                                 │        │   ├─ delete / mkdir / rename     │
+│       ├─ helper (HTTP)   ← primary                             │        │   ├─ journal / locks             │
+│       └─ ftp             ← optional fallback                   │  FTP   │   └─ self-update                 │
+│                                                                │◄ ─ ─ ─►│  (FTP server, optional)          │
+└────────────────────────────────────────────────────────────────┘        └──────────────────────────────────┘
+```
+
+Transport interface (Go):
+
+```go
+type Transport interface {
+    Info(ctx) (ServerInfo, error)
+    Manifest(ctx, prefix string, shard, shards int) ([]RemoteEntry, error)
+    Get(ctx, paths []string, w func(RemoteEntry, io.Reader) error) error
+    Put(ctx, files []PutFile) ([]PutResult, error)   // with expected-hash CAS
+    Delete(ctx, files []DeleteFile) ([]Result, error)  // with expected-hash CAS
+    Mkdir / Rename / ...
+}
+```
+
+The planner and executor only talk to this interface. That keeps FTP pluggable and makes testing easy with an in-memory or local-directory transport.
+
+---
+
+## 4. Sync model
+
+Every tracked file has three versions:
+
+- **base** — the content at the last successful sync (hash always; full content for text files in `.sgp/base/`)
+- **local** — the working copy
+- **remote** — the file on the server
+
+Change detection is by **content hash (sha1)**. mtimes and sizes are only used as a fast path ("unchanged since last scan, skip hashing").
+
+### Classification
+
+| local vs base | remote vs base | Action |
+|---|---|---|
+| unchanged | unchanged | nothing |
+| changed | unchanged | **push** |
+| unchanged | changed | **pull** |
+| changed | changed, same content | update state only |
+| changed | changed, different | **conflict** |
+| new | absent | push (new) |
+| absent | new | pull (new) |
+| new | new, same content | update state only |
+| new | new, different | conflict |
+| deleted | unchanged | delete remote (**confirm**) |
+| unchanged | deleted | delete local (**confirm**) |
+| deleted | changed | conflict (delete vs modify) |
+| changed | deleted | conflict (modify vs delete) |
+| deleted | deleted | drop from state |
+| file vs directory type clash | | conflict, manual |
+
+Files with no base (first sync of an existing local copy) are treated as "new" on both sides; identical content resolves automatically.
+
+### Directories
+
+Directories are tracked and synced as entries of their own, including empty ones.
+
+- State and manifest list directories with type `dir` and mode. Directory mtimes are ignored, because they change whenever their content changes.
+- New directory on one side: created on the other side.
+- Deleted directory on one side: deleted on the other side (**confirm**) only if it is empty there after all file operations of the plan. If the other side added files inside it, that is a conflict.
+- Execution order: create directories first (top-down), then files, then remove directories (deepest first).
+- File vs directory at the same path: conflict, manual.
+
+### State file (`.sgp/state.json`)
+
+```json
+{
+  "version": 1,
+  "remote_root": "shop/app",
+  "last_sync": "2026-12-20T15:30:00Z",
+  "files": {
+    "src/index.php": {
+      "hash": "3f786850e387550fdab836ed7e6dc881de23001b",
+      "size": 4211,
+      "local_mtime": 1766244600123456789,
+      "remote_mtime": 1766244601,
+      "remote_mode": "0644",
+      "base_stored": true
+    },
+    "public/uploads/2026/": {
+      "type": "dir",
+      "remote_mode": "0755"
+    }
+  }
+}
+```
+
+JSON is fine for ~21k entries (a few MB). Writes are atomic (write temp + rename) and happen periodically during long operations so a crash loses little. Can be swapped for bbolt/SQLite later if needed.
+
+### Base copies
+
+- Text files: full copy in `.sgp/base/` for 3-way merges.
+- Binary files (detected by NUL bytes in the first 8 KB, or by extension): hash only. Merging a JPEG makes no sense, and it saves disk.
+
+---
+
+## 5. Configuration (`.sgp/config.yaml`)
+
+```yaml
+# SyncGoPhant configuration
+remote:
+  url: https://example.com/sgp.php       # helper endpoint
+  root: shop/app                         # subtree of this working copy, relative to the helper's jail
+  key_id: k1
+  # secret: from $SGP_SECRET or .sgp/secret (0600)
+
+helper:                                  # baked into sgp.php by `sgp helper render`
+  root: ""                               # jail on the server; "" = the helper's own directory
+  data_dir: .sgp-data-7f3a9c             # random suffix, chosen by `sgp init`
+  allow_http: false                      # testing only
+  allow_ips: []
+
+# Optional: only sync these subpaths of root (default: everything)
+include:
+  - src/
+  - templates/
+  - public/assets/
+
+ftp:                                     # optional fallback, omit to disable
+  host: ftp.example.com
+  port: 21
+  user: web123
+  tls: explicit                          # explicit | implicit | none
+  root: /htdocs/shop/app
+  # password: from $SGP_FTP_PASSWORD or keyring
+
+transfer:
+  workers: 4                             # parallel HTTP requests
+  batch_bytes: 50MB                      # max uncompressed bytes per tar batch
+  chunk_bytes: 8MB                       # chunk size for large uploads
+  large_file: 16MB                       # files above this use chunked upload / resumable download
+  compress: auto                         # auto | always | never
+  compress_level: 2
+
+manifest:
+  shards: auto                           # parallel manifest requests; auto from info / measured speed
+
+rules:                                   # first match wins; default mode is sync
+  - path: var/cache/**
+    mode: ignore
+  - path: public/uploads/**
+    mode: pull-only                      # remote is authoritative, never pushed, no conflicts
+  - path: data/settings.json
+    mode: sync
+  - path: var/log/*.log
+    mode: pull-only
+    watch: false                         # don't poll in watch mode
+
+lint:
+  php: auto                              # auto | local | remote | off
+
+merge:
+  tool: auto                             # auto | builtin | meld | kdiff3 | vimdiff | code | phpstorm | "<custom cmd {base} {local} {remote} {merged}>"
+
+watch:
+  debounce: 500ms
+  poll: 30s                              # remote poll interval
+  auto_pull: true                        # pull remote-only changes
+  auto_merge: true                       # true | false | ask — only if merge is clean and lint passes
+  notify: true                           # desktop notification on conflicts
+
+completion:
+  timeout: 300ms                         # network budget for completion; 0 = cache only
+
+history:
+  keep: 20                               # versions per file
+  max_age: 30d
+```
+
+The config lives inside `.sgp/` and is not shared by default. To share it, keep it elsewhere (e.g. a shared repo) and symlink `.sgp/config.yaml` to it. It contains no secrets, so that is safe.
+
+`sgp` never rewrites the config file: probe results go to `.sgp/server.json`. Should a write ever be needed, it goes to the symlink target, so a symlink is never replaced by a regular file.
+
+One project directory maps to exactly one host. There are no named remotes.
+
+---
+
+## 6. Ignore rules and modes
+
+### `.sgpignore`
+
+Plain gitignore syntax: `#` comments, `!` negation, trailing `/` for directories only, leading `/` for anchoring, `*`, `?`, `[...]`, `**`.
+
+Nested `.sgpignore` files work like nested `.gitignore` files:
+
+- Patterns in a nested file are relative to that file's directory.
+- Deeper files take precedence over higher ones, and later lines over earlier ones.
+- As in git, a file cannot be re-included with `!` if one of its parent directories is excluded.
+- Ignore rules apply to both sides: the remote manifest is filtered with the local ignore files. A directory that exists only on the remote is judged by the ignore files of its nearest local ancestor.
+- Fully ignored directories are sent to the helper as excluded prefixes, so it doesn't even walk or hash them (e.g. a big ignored cache dir).
+- `.sgpignore` files are local only and never synced. Uploading them would also make them publicly readable on the webspace.
+
+Built-in ignores (cannot be overridden): `.sgp/`, `.sgpignore`. Default suggestions in a generated `.sgpignore`: `.git/`, `.idea/`, `.vscode/`, `*.swp`, `*~`, `.#*`, `4913` (vim probe file).
+
+### Modes
+
+Rules in `.sgp/config.yaml` assign a mode per path:
+
+| Mode | Push | Pull | Conflicts |
+|---|---|---|---|
+| `sync` (default) | yes | yes | yes |
+| `pull-only` | never | yes | remote wins, local changes are reported, not uploaded |
+| `push-only` | yes | never | local wins after confirm |
+| `ignore` | — | — | — |
+
+Ignored paths are fully invisible: not listed, not hashed, not transferred, not deleted.
+
+### Inspecting
+
+```
+sgp ignored [paths]        # list all ignored paths (local and remote) with the matching rule
+sgp check-ignore <path>    # explain: ".sgpignore:12: var/cache/" or "config.yaml rules[0] (mode ignore)"
+sgp rules [paths]          # show effective mode per path
+```
+
+---
+
+## 7. Server helper (`sgp.php`)
+
+Single file, PHP 7.4 compatible and PHP 8.x clean. Requires `ext-openssl` (for the envelope, available on practically every host) and `hash_hkdf` (PHP 7.1.2+); uses zlib if available.
+
+Generated by `sgp helper render` with the configuration baked in at the top:
+
+```php
+const SGP_ROOT     = '/var/www/web123/htdocs/shop/app';   // jail
+const SGP_DATA_DIR = '/var/www/web123/htdocs/.sgp-data-7f3a9c';  // hash cache, journal, chunks, trash
+const SGP_KEY_ID   = 'k1';
+const SGP_KEY      = '...';                                // 32-byte shared secret, base64
+```
+
+### Data dir protection
+
+`sgp` assumes the data dir is **inside the docroot** and publicly reachable, and protects it that way regardless of host setup:
+
+- Every file the helper writes there is named `*.php` and starts with a fixed guard:
+
+  ```php
+  <?php exit; ?>
+  ```
+
+  Requesting it over HTTP executes the guard and returns an empty response, so nothing can be downloaded. That includes trash copies of uploaded PHP files: they can't be executed with their original content either.
+- The helper strips the guard (fixed length) when reading. Binary content (chunks, trash copies of images) works the same way, since everything after `?>` is treated as raw bytes.
+- The directory name carries a random suffix chosen at `helper render` time, so it can't be guessed.
+- Additionally an `index.php` (guard only) and an `.htaccess` with `Require all denied`, as defense in depth where Apache honors it.
+- The data dir is never part of the manifest, even if it lies inside `SGP_ROOT`.
+
+### Endpoint
+
+All requests: `POST https://host/sgp.php`, optionally with an opaque random query (`?r=<random>`) against caches. Nothing meaningful is ever in the URL or in custom headers. The helper's filename is configurable, so it can be renamed to something inconspicuous.
+
+### Envelope
+
+Every request and response body is an encrypted, authenticated container. This is always on. It solves three problems at once:
+
+- **WAF / mod_security**: the WAF sees only random bytes. No PHP code, SQL-like strings or `../` paths to match, neither in requests (uploads) nor in responses (PHP source in downloads).
+- **Authentication**: only someone with the shared secret can produce a valid frame. No separate signature scheme needed.
+- **Defense in depth**: content stays confidential even if TLS is misconfigured or terminated by a proxy.
+
+#### Format
+
+```
+request / response body:
+  magic      "SGP1"                      4 bytes
+  key id     length-prefixed string      (cleartext, selects the secret; later: one per user)
+  salt       16 random bytes             (fresh per request)
+  frames     repeated:
+    flags+len  uint32 big endian         (high bit = final frame, rest = ciphertext length)
+    ciphertext AES-256-GCM, plaintext ≤ 1 MB
+    tag        16 bytes
+```
+
+- Keys: `HKDF-SHA256(secret, salt, "sgp req")` for the request, `HKDF-SHA256(secret, salt, "sgp resp")` for the response. Every request uses fresh keys.
+- Nonce per frame: 12 bytes = frame counter. Unique because each key is used for one stream only.
+- AAD per frame: magic, key id, salt, frame index, final flag. Frames can't be reordered, dropped or truncated without detection; a missing final frame is an error.
+- Frame 0 is a JSON header. Request: `{"op": "put", "time": 1766244600, "params": {...}, "compress": "gzip"}`. Response: `{"status": "ok", ...}` or an error.
+- Following frames carry the payload stream (tar for `get`/`put`, data for chunks). Compression (gzip) is applied inside, before encryption, per stream.
+- Streaming works in both directions with constant memory: PHP encrypts/decrypts frame by frame with `openssl_encrypt`/`openssl_decrypt` (`aes-256-gcm`, `OPENSSL_RAW_DATA`).
+
+#### Replay protection
+
+- `time` in the header must be within ±300 s of server time.
+- The salt is remembered for that window (guarded file in the data dir); a repeated salt is rejected.
+
+#### HTTP level
+
+- Requests: `Content-Type: application/octet-stream`, read via `php://input`. If the probe finds that blocked, the CLI switches to `multipart/form-data` with the envelope as a single file field (looks like an ordinary upload). Multipart is subject to `upload_max_filesize` and goes through a temp file, so batches get smaller in that mode.
+- Responses: always `200`, `Content-Type: application/octet-stream`, no `Content-Encoding` header, so neither WAF nor proxy tries to decode or inspect them. Errors are reported inside the envelope.
+- Requests that don't decrypt get a bare `404`, so the helper isn't identifiable.
+- No HTTP Range: resuming is done with an `offset` parameter inside the envelope.
+
+#### Other auth measures
+
+- HTTPS required (helper refuses plain HTTP unless explicitly allowed for testing).
+- Optional IP allowlist in the helper constants.
+- If `ext-openssl` is missing, the helper answers every request with the fixed plaintext `SGP-NO-OPENSSL`, so `sgp init` can report it clearly.
+
+#### Plain mode (testing only)
+
+`--insecure-plain` sends unencrypted bodies with an HMAC signature header. Only accepted if the helper was rendered with `SGP_ALLOW_PLAIN = true`. Meant for local tests with `php -S` and protocol debugging, never for production.
+
+### Path safety
+
+- All paths are relative to `SGP_ROOT`, normalized, `..` rejected.
+- After resolving, `realpath` of the parent must lie inside `SGP_ROOT`.
+- Symlinks are reported in the manifest but never followed or written through.
+- The helper itself and `SGP_DATA_DIR` are never listed, read or written by file ops.
+
+### Operations
+
+| Op | Purpose |
+|---|---|
+| `info` | PHP version, limits (`max_execution_time`, `post_max_size`, `upload_max_filesize`, `memory_limit`), available functions (`exec`, zlib, openssl), helper version, server time |
+| `probe` | WAF / proxy detection: echo bodies of various sizes in both content types, stream N bytes |
+| `manifest` | list files under a prefix with size, mtime, mode, sha1; supports sharding |
+| `get` | stream a tar of the requested paths; single files can start at an offset (resume) |
+| `put` | accept a tar stream, write atomically with compare-and-swap |
+| `upload-begin` / `upload-chunk` / `upload-commit` | chunked upload for large files |
+| `delete` | delete with compare-and-swap; moves to trash instead of unlinking |
+| `mkdir`, `rename`, `chmod` | needed when running without FTP |
+| `lint` | `php -l` on a temp file, if `exec` is available |
+| `journal` | read the server-side journal since a given id |
+| `lock` / `unlock` | advisory locks (multi-user) |
+| `self-update` | replace `sgp.php` safely |
+
+### Manifest and hash cache
+
+Hashing 21k files on every status is the expensive part, not the transfer of the list. So:
+
+- The helper keeps a hash cache in `SGP_DATA_DIR/hashcache` keyed by `(path, size, mtime, inode)`. Only changed files are rehashed. A no-change manifest is then just a stat walk (~0.2–0.5 s for 21k files).
+- **Sharding**: the client requests `shard=i&shards=n`. The helper assigns files by `crc32(path) % n`. Each shard is a full walk but only hashes and returns its own share; the client sends `n` requests in parallel. Keeps every request well below `max_execution_time` even on a cold cache.
+- Offset-based pagination is deliberately not used: it needs a stable order and a full walk per page anyway.
+- Response is gzipped JSON lines: `{"p":"src/index.php","s":4211,"m":1766244601,"o":"0644","h":"3f78..."}`.
+- Optional later: delta mode where the client sends its known `(path, size, mtime)` and gets only differences.
+
+### `get`: tar stream
+
+- The client sends a list of paths, the helper streams a tar inside the envelope, gzipped inside for compressible batches.
+- The PHP tar writer supports PAX headers for long paths (>100 chars) and large files (>8 GiB).
+- Every entry carries PAX records `SGP.sha1` and `SGP.mode`, so the client verifies integrity per file.
+- Output buffering and `zlib.output_compression` are disabled. Files are sent with `fread`/`echo`/`flush` in 1 MB chunks. Memory use stays constant.
+- On Linux, `max_execution_time` doesn't count stream I/O, so long downloads mostly work. Proxy/FastCGI timeouts still apply, which is why batches are limited by bytes.
+- Large single files: `get` with `offset` → resumable.
+
+### `put`: tar stream with compare-and-swap
+
+- The client streams a tar. Each entry carries PAX records:
+  - `SGP.expect` — sha1 the remote file must currently have (empty = must not exist, `*` = force)
+  - `SGP.sha1` — hash of the new content
+  - `SGP.mode` — file mode
+- For each entry the helper:
+  1. writes it to a temp file in the target directory (`.name.sgp-tmp-XXXX`)
+  2. verifies `SGP.sha1`
+  3. optionally lints it (`.php`, if enabled and `exec` available)
+  4. checks the current remote hash against `SGP.expect` **immediately before** the rename
+  5. moves the old version to `SGP_DATA_DIR/trash/` (server-side safety history)
+  6. `rename()`s the temp file into place (atomic, no visitor ever sees a half-written PHP file)
+  7. appends to the journal
+- The response lists the result per file: `ok`, `conflict` (with the current remote hash), `lint-failed` (with message), `error`.
+- `post_max_size` limits raw POST bodies, so batches stay under the limit reported by `info` (adapted on failures, see section 14) and large files use the chunked upload.
+
+### Chunked upload
+
+`upload-begin` (path, size, sha1, expect) → upload id; `upload-chunk` (id, offset, data) appends to `SGP_DATA_DIR/chunks/<id>`; `upload-commit` (id) runs steps 2–7 above. Interrupted uploads resume from the last confirmed offset. Stale chunk files are cleaned after 24 h.
+
+### Self-update
+
+`sgp helper update`: upload the new helper as `sgp.php.new`, self-test it via HTTP (`info` with new version), then rename `sgp.php` → `sgp.php.bak`, `sgp.php.new` → `sgp.php`. If the self-test fails, the old helper stays active. Important because without FTP a broken helper could not be repaired by the tool.
+
+### Bootstrap
+
+Without FTP, the helper is uploaded manually once (hoster file manager, etc.). `sgp init` renders it with a fresh key and tells the user where to put it. With FTP configured, `sgp helper install` uploads it automatically.
+
+---
+
+## 8. Transfer strategy
+
+- **Batching**: files are grouped into tar batches up to `batch_bytes` (uncompressed), sent over `workers` parallel connections.
+- **Compression**: per batch. Text-like files (php, js, css, html, json, xml, svg, sql, txt, md, …) go into compressed batches at a low gzip level. Already-compressed formats (jpg, png, gif, webp, avif, mp4, webm, zip, gz, pdf, woff2, …) go into raw batches. Unknown extensions: quick compressibility check on the first 64 KB. Saves CPU on throttled shared hosts.
+- **Large files** (> `large_file`): downloaded individually with offset/resume, uploaded with chunked upload.
+- **Integrity**: every file is verified by sha1 after transfer, on both sides.
+- **Local writes**: download into `.sgp/tmp/`, verify, then rename into place. Local files never end up half-written either.
+
+---
+
+## 9. Commands
+
+Global flags: `-C <dir>` (working copy, default: search upwards for `.sgp/`), `--dry-run`, `-y/--yes`, `-v/--verbose`, `-q/--quiet`, `--json`, `--transport helper|ftp`, `--no-color`.
+
+All path arguments are relative to the current directory and narrow the operation further within the configured subtree.
+
+| Command | Description |
+|---|---|
+| `sgp init [url]` | create `.sgp/` with config and key, render helper, check server |
+| `sgp clone <url> [dir]` | init + full pull |
+| `sgp probe` | run WAF / proxy detection and show the server's capabilities |
+| `sgp status [paths]` | show changes since last sync, both sides |
+| `sgp diff [paths]` | unified diff local ↔ remote; `--base` local ↔ last sync; `--remote-base` remote ↔ last sync |
+| `sgp pull [paths]` | download remote changes |
+| `sgp push [paths]` | upload local changes (remote state re-checked via CAS) |
+| `sgp sync [paths]` | pull + push in one plan |
+| `sgp resolve <paths> --mine\|--theirs\|--merge` | resolve conflicts |
+| `sgp watch [paths]` | watch mode |
+| `sgp ignored [paths]` | list ignored paths with matching rule |
+| `sgp check-ignore <paths>` | explain why a path is (not) ignored |
+| `sgp rules [paths]` | show effective modes |
+| `sgp history <path>` | list saved versions; `sgp restore <path> <version>` |
+| `sgp log` | local operation log; `--remote` shows the server journal |
+| `sgp helper render\|install\|update\|rotate-key` | manage the helper |
+| `sgp completion bash\|zsh\|fish` | shell completion |
+
+### Plan / apply
+
+Every mutating command first builds a plan, then executes it.
+
+- `--dry-run` prints the plan and exits:
+
+  ```
+  push    src/index.php              4.1 KB
+  push    src/lib/Cart.php (new)     12.3 KB
+  pull    templates/home.twig        2.0 KB   changed remote 14:02
+  delete  remote: src/old.php                 (local deleted)
+  CONFLICT templates/cart.twig                changed local + remote
+  ─ 2 push (16.4 KB), 1 pull (2.0 KB), 1 delete, 1 conflict
+  ```
+
+- `--json` gives the same plan machine-readable.
+- Later: `sgp plan -o plan.json` + `sgp apply plan.json`.
+
+### Confirmation
+
+- Deletes always need confirmation: `[y]es [n]o [a]ll [q]uit`. "All" applies to the remaining deletes of this run only.
+- Deletes are listed in their own section and are never confirmed implicitly by a conflict "all".
+- `--yes` confirms everything (for scripts).
+
+---
+
+## 10. Conflicts and merging
+
+Interactive prompt per conflict:
+
+```
+CONFLICT templates/cart.twig (changed local + remote, remote changed 14:02)
+  [m]ine  [t]heirs  [3]-way merge  [d]iff  [s]kip  [M]ine for all  [T]heirs for all  [q]uit
+```
+
+- **mine**: push the local version (CAS against the remote hash we just saw). The overwritten remote version goes to `.sgp/history/` and server trash.
+- **theirs**: pull the remote version. The local version goes to `.sgp/history/`.
+- **3-way merge**:
+  - builtin: `git merge-file -p local base remote` (works without a git repo). A clean merge writes the result; otherwise writes conflict markers into the local file.
+  - external tool: `merge.tool` with `{base} {local} {remote} {merged}` placeholders, auto-detected (meld, kdiff3, vimdiff, VS Code, PhpStorm).
+  - After merging, base is set to the remote version. The merged file is then simply "locally changed" and goes up on the next push — same semantics as git.
+- Binary files: only mine / theirs / skip.
+- **Conflict-marker guard**: `push` refuses files containing `<<<<<<<`, `=======`, `>>>>>>>` lines (override with `--force-markers`).
+- Non-interactive: `--mine`, `--theirs`, `--merge` (falls back to skip if not clean), default skip with a non-zero exit code.
+
+Unresolved conflicts are recorded in the state, so `sgp status` and completion know about them.
+
+---
+
+## 11. Lint
+
+`php -l` before uploading `.php` files:
+
+- `remote`: the helper lints the temp file before rename (needs `exec` on the host; reported by `info`). Uses the server's PHP version, which is the most accurate.
+- `local`: run local `php -l`. The local PHP version may differ from 7.4.
+- `auto`: remote if available, else local if `php` exists, else off with a warning.
+
+Lint failures abort that file's upload and are reported; other files continue.
+
+---
+
+## 12. Watch mode
+
+```
+sgp watch [paths]
+```
+
+- **Local side**: inotify (via fsnotify), one watch per directory, so 21k files are no problem. New directories are added automatically. Check `fs.inotify.max_user_watches` and warn if it is too low.
+- **Debounce** (default 500 ms) per path. Editors save in bursts, via temp files and renames; only the final state counts. Editor temp files are ignored via default ignore rules.
+- On a settled local change:
+  1. Ask the helper for the current remote hash (cheap single-file manifest).
+  2. If remote == base: upload with CAS.
+  3. If remote changed: try a 3-way merge (text, `auto_merge: true`):
+     - clean merge + lint passes → write locally, upload the merge, note in log and history.
+     - otherwise → **do not upload**, mark as conflict, terminal warning + desktop notification (`notify-send`).
+  4. `auto_merge: ask` prompts in the terminal instead.
+- **Remote side**: poll the manifest every `poll` (cheap thanks to the hash cache, and later via journal ids). Remote-only changes are pulled if `auto_pull: true`, otherwise reported.
+- Pull-only rules: pulled, never uploaded. Rules with `watch: false` are skipped by the poller.
+- A status line shows the last action, pending uploads and open conflicts.
+- Warning: auto-merge puts a result live without review. That's why lint is mandatory for auto-merge and the previous remote version is always kept in history for quick undo.
+
+---
+
+## 13. Shell completion
+
+Built on cobra's dynamic completion (`ValidArgsFunction`, flag completion functions). Generated for bash, zsh and fish, registered for both `sgp` and `syncgophant`.
+
+Context-aware suggestions:
+
+| Context | Suggestions |
+|---|---|
+| `sgp push <TAB>` | locally changed files |
+| `sgp pull <TAB>` | remotely changed files |
+| `sgp resolve <TAB>` | conflicted files |
+| `sgp diff <TAB>` | all changed files, any direction |
+| `sgp check-ignore <TAB>` | all paths, including ignored |
+| `sgp history <TAB>` | files with saved versions |
+| other path args | tree paths within the subtree, ignored hidden, directory-by-directory |
+| `--merge-tool` | installed merge tools |
+| `--transport` | `helper`, `ftp` (if configured) |
+
+zsh and fish show descriptions, e.g. `templates/cart.twig -- conflict (local+remote)`.
+
+Data source:
+
+- Local state and the cached manifest in `.sgp/cache/` are always used.
+- Completion may refresh from the network within `completion.timeout` (default 300 ms). If that runs out, the cache is used, and a background refresh updates it for the next TAB.
+- Local hashing during completion is limited to the stat fast-path, so it stays fast.
+
+---
+
+## 14. Server capabilities and limits
+
+### Dynamic limits
+
+PHP limits are not configured, they are read live. The CLI calls `op=info` at the start of every run (cached for a few minutes in `.sgp/server.json`, so completion and watch don't call it constantly) and derives:
+
+- `post_max_size`, `upload_max_filesize` → batch and chunk size for uploads (with safety margin)
+- `max_execution_time` → how much work one request may do (manifest shards, hashing on cold cache)
+- `memory_limit` → upper bound for anything the helper buffers
+- `exec` / `disable_functions` → remote lint available?
+- zlib, openssl → compression, encrypted envelope
+- PHP and helper version → compatibility checks
+
+The CLI manages all of it. `transfer.*` values in the config are only optional upper bounds.
+
+Some limits are invisible to PHP: proxy or web server body limits (nginx `client_max_body_size`, CDN limits), FastCGI timeouts, rate limiting. So the CLI also adapts at runtime:
+
+- HTTP 413 or connection reset on upload → halve the batch/chunk size, retry, remember the learned limit in `.sgp/server.json`.
+- Timeout / 504 on manifest or download → more shards, smaller batches.
+- 429 / 503 → reduce parallel workers, exponential backoff.
+- Learned limits expire after a while and are probed upwards again, in case the host changed something.
+
+### WAF detection
+
+`sgp probe` (also run automatically by `init` and after suspicious failures) checks whether something between client and helper interferes:
+
+- request bodies containing PHP code, SQL-like strings, `../` paths
+- binary bodies, `application/octet-stream` vs `multipart/form-data`
+- responses containing PHP source
+- large bodies, streaming
+- if `application/octet-stream` is blocked, whether `multipart/form-data` works → switch request mode
+- HTTP basic auth in front of the helper (credentials configurable)
+
+Typical signatures: 403 with a hoster error page, 406, 501, a reset connection, or a response that isn't from the helper (missing signature header).
+
+---
+
+## 15. Security
+
+- The helper can write files, so it is security-relevant. It must be treated like an admin interface.
+- HTTPS only, plus the always-on encrypted envelope (AES-256-GCM, per-request keys via HKDF, replay protection).
+- Strict jail to `SGP_ROOT`, no symlink following, never touches itself or its data dir.
+- `SGP_DATA_DIR` is assumed to be publicly reachable. Every file in it is a `.php` file with an `<?php exit; ?>` guard, the directory name is random, plus `index.php` and `.htaccess` as extra layers (section 7).
+- `sgp helper rotate-key` replaces the key (via the helper itself).
+- Local secrets: `$SGP_SECRET`, keyring (Secret Service, when available), or `.sgp/secret` with mode 0600. Never in the config.
+- FTP: TLS (`explicit`) by default; plain FTP needs `tls: none` explicitly and prints a warning, since it sends the password in cleartext.
+
+---
+
+## 16. Multi-user preparation
+
+Currently single user, but cheap to prepare:
+
+- **Journal**: the helper appends every write (`id, time, user, op, path, old hash, new hash`) to `SGP_DATA_DIR/journal`. `sgp status` and the conflict prompt can show "changed by Anna, 5 min ago". The watch poller can ask "what changed since journal id X" instead of polling the whole manifest.
+- **User identity**: one key per user (`SGP_KEYS = ['dirk' => '...', 'anna' => '...']`), so the journal knows who did what and keys can be revoked individually.
+- **Advisory locks**: `sgp lock <path>` → others get warned in status/push/watch. Purely social, not enforced.
+- The full manifest scan always stays as the source of truth, because someone may edit through plain FTP or the hoster's file manager and bypass the journal.
+
+---
+
+## 17. FTP fallback
+
+Optional, only active when `ftp:` is configured.
+
+- Used for `sgp helper install` (bootstrap), and as transport with `--transport ftp` when the helper is unavailable.
+- Listing via MLSD walk with several parallel connections; change detection by size + mtime (less reliable than hashes, so a "both changed" on FTP downloads the remote file and compares content before declaring a conflict).
+- Uploads to a temp name + RNFR/RNTO (atomic-ish). Re-check size/mtime right before the rename (best-effort CAS; FTP can't do better).
+- Library: `github.com/jlaffaye/ftp`.
+
+---
+
+## 18. Implementation notes
+
+- Go, Linux only for now. Keep paths as `/`-separated relative strings internally anyway.
+- Dependencies (planned): `spf13/cobra` (CLI + completion), `go.yaml.in/yaml/v3` (config), `fsnotify/fsnotify` (watch), `jlaffaye/ftp` (fallback). Everything else from the standard library (`archive/tar`, `compress/gzip`, `crypto/aes`, `crypto/cipher`, `crypto/hkdf`, `crypto/sha1`, `net/http`).
+- gitignore matcher: own implementation (small, fully tested) or a small library — decide during milestone 1.
+- Merge: shell out to `git merge-file` if present; else a builtin diff3 (`diff3 -m` exists on most systems as a fallback).
+- Testing:
+  - transport-level tests against a local-directory transport
+  - integration tests run `sgp.php` with `php -S` locally (PHP is installed) — real protocol, real tar streams, no server needed
+  - PHP helper tested against PHP 7.4 (docker image) and current 8.x
+- Release: goreleaser for linux/amd64 and linux/arm64, `sgp` + `syncgophant` symlink, completion files included.
+
+---
+
+## 19. Milestones
+
+1. **Foundation**
+   helper: envelope, `info`, `manifest` (hash cache, shards), `get` (tar stream), `put` (tar stream + CAS), `delete`
+   CLI: `init`, `clone`, `status`, `diff`, `pull`, `push`, `sync`, `.sgpignore`, `ignored`, `check-ignore`, `--dry-run`, confirm with all
+2. **Conflicts**
+   mine / theirs / 3-way merge (builtin + external), `resolve`, conflict-marker guard, history, server trash
+3. **Comfort**
+   completion (dynamic, with network timeout), rules/modes, `probe`, compression strategy, chunked upload, resumable download, lint
+4. **Watch**
+   inotify + debounce, remote poll, auto-pull, auto-merge, notifications
+5. **Extras**
+   FTP fallback, journal, per-user keys, locks, helper self-update and key rotation, `plan`/`apply`
+
+---
+
+## 20. Open questions
+
+None at the moment.
