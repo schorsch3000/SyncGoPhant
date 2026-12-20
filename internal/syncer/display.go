@@ -1,8 +1,11 @@
 package syncer
 
 import (
+	"bytes"
 	"fmt"
 	"io"
+	"os"
+	"os/exec"
 	"strings"
 
 	"syncgophant/internal/plan"
@@ -116,4 +119,34 @@ func PrintSummary(w io.Writer, pl *plan.Plan, verbose bool) {
 		return
 	}
 	fmt.Fprintln(w, "─ "+strings.Join(parts, ", "))
+}
+
+// Diff prints a unified diff; an empty path means the file is absent.
+func Diff(w io.Writer, a, b, la, lb string) {
+	if a == "" {
+		a = os.DevNull
+	}
+	if b == "" {
+		b = os.DevNull
+	}
+	out, _ := exec.Command("diff", "-u", "--label", la, "--label", lb, a, b).Output()
+	if bytes.Contains(out, []byte("Binary files")) || bytes.Contains(out[:min(len(out), 8000)], []byte{0}) {
+		fmt.Fprintln(w, "binary files differ")
+		return
+	}
+	for _, line := range strings.SplitAfter(string(out), "\n") {
+		if Color {
+			switch {
+			case strings.HasPrefix(line, "+++"), strings.HasPrefix(line, "---"):
+				line = "\033[1m" + strings.TrimSuffix(line, "\n") + "\033[0m\n"
+			case strings.HasPrefix(line, "+"):
+				line = "\033[32m" + strings.TrimSuffix(line, "\n") + "\033[0m\n"
+			case strings.HasPrefix(line, "-"):
+				line = "\033[31m" + strings.TrimSuffix(line, "\n") + "\033[0m\n"
+			case strings.HasPrefix(line, "@@"):
+				line = "\033[36m" + strings.TrimSuffix(line, "\n") + "\033[0m\n"
+			}
+		}
+		fmt.Fprint(w, line)
+	}
 }

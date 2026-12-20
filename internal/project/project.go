@@ -94,6 +94,12 @@ type Config struct {
 	Manifest struct {
 		Shards int `yaml:"shards,omitempty"`
 	} `yaml:"manifest"`
+	Merge struct {
+		Tool string `yaml:"tool,omitempty"` // auto | builtin | meld | kdiff3 | vimdiff | code | phpstorm | template
+	} `yaml:"merge"`
+	History struct {
+		MaxAge string `yaml:"max_age,omitempty"` // e.g. 30d
+	} `yaml:"history"`
 }
 
 // Project is a loaded working copy.

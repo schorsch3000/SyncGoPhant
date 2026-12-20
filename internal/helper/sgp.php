@@ -20,6 +20,8 @@ const SGP_PROTOCOL = 1;
 const SGP_MAX_FRAME = 1048576;
 const SGP_GUARD = "<?php exit; ?>\n";
 const SGP_CLOCK_SKEW = 300;
+const SGP_TRASH_DAYS = 30;
+const SGP_TRASH_ID = '/^[0-9]{8}-[0-9]{6}-[a-f0-9]{6}$/';
 
 error_reporting(E_ALL);
 ini_set('display_errors', '0');
@@ -632,6 +634,7 @@ function sgp_trash($paths, $abs, $rel)
 {
     static $dir = null;
     if ($dir === null) {
+        sgp_trash_prune($paths);
         $dir = $paths->data . '/trash/' . gmdate('Ymd-His') . '-' . bin2hex(random_bytes(3));
     }
     $target = $dir . '/' . $rel . '.php';
@@ -647,6 +650,39 @@ function sgp_trash($paths, $abs, $rel)
     stream_copy_to_stream($src, $dst);
     fclose($src);
     fclose($dst);
+}
+
+function sgp_rmtree($dir)
+{
+    foreach ((array)@scandir($dir) as $n) {
+        if (!is_string($n) || $n === '.' || $n === '..') {
+            continue;
+        }
+        $p = $dir . '/' . $n;
+        if (is_dir($p) && !is_link($p)) {
+            sgp_rmtree($p);
+        } else {
+            @unlink($p);
+        }
+    }
+    @rmdir($dir);
+}
+
+// sgp_trash_prune removes trash older than SGP_TRASH_DAYS, at most once per hour.
+function sgp_trash_prune($paths)
+{
+    $base = $paths->data . '/trash';
+    $marker = $paths->data . '/trash-pruned.php';
+    if (!is_dir($base) || (is_file($marker) && filemtime($marker) > time() - 3600)) {
+        return;
+    }
+    @file_put_contents($marker, SGP_GUARD);
+    $limit = gmdate('Ymd-His', time() - SGP_TRASH_DAYS * 86400);
+    foreach ((array)@scandir($base) as $n) {
+        if (is_string($n) && preg_match(SGP_TRASH_ID, $n) && substr($n, 0, 15) < $limit) {
+            sgp_rmtree($base . '/' . $n);
+        }
+    }
 }
 
 // sgp_commit atomically replaces $rel with $tmp if the current content matches $expect.
@@ -1194,6 +1230,69 @@ function op_mkdir($paths, $p, $in, $out)
     $out->close();
 }
 
+function op_trash_list($paths, $p, $in, $out)
+{
+    $prefix = isset($p['prefix']) ? (string)$p['prefix'] : '';
+    $paths->check($prefix);
+    $base = $paths->data . '/trash';
+    $glen = strlen(SGP_GUARD);
+    $out->header(array('ok' => true));
+    foreach ((array)@scandir($base) as $id) {
+        if (!is_string($id) || !preg_match(SGP_TRASH_ID, $id)) {
+            continue;
+        }
+        $stack = array('');
+        while ($stack) {
+            $sub = array_pop($stack);
+            $dir = $base . '/' . $id . ($sub === '' ? '' : '/' . $sub);
+            foreach ((array)@scandir($dir) as $n) {
+                if (!is_string($n) || $n === '.' || $n === '..') {
+                    continue;
+                }
+                $rel = $sub === '' ? $n : $sub . '/' . $n;
+                if (is_dir($dir . '/' . $n)) {
+                    $stack[] = $rel;
+                    continue;
+                }
+                if (substr($rel, -4) !== '.php') {
+                    continue;
+                }
+                $rel = substr($rel, 0, -4);
+                if ($prefix !== '' && $rel !== $prefix && strpos($rel, $prefix . '/') !== 0) {
+                    continue;
+                }
+                $out->write(json_encode(array('id' => $id, 'p' => $rel,
+                    's' => max(0, filesize($dir . '/' . $n) - $glen)), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n");
+            }
+        }
+    }
+    $out->close();
+}
+
+function op_trash_get($paths, $p, $in, $out)
+{
+    $id = isset($p['id']) ? (string)$p['id'] : '';
+    $rel = isset($p['path']) ? (string)$p['path'] : '';
+    if (!preg_match(SGP_TRASH_ID, $id)) {
+        throw new SgpError('protocol', 'invalid trash id');
+    }
+    $paths->check($rel);
+    $fh = @fopen($paths->data . '/trash/' . $id . '/' . $rel . '.php', 'rb');
+    if ($fh === false || fread($fh, strlen(SGP_GUARD)) !== SGP_GUARD) {
+        throw new SgpError('missing', 'no such trash entry');
+    }
+    $out->header(array('ok' => true));
+    while (!feof($fh)) {
+        $c = fread($fh, 1048576);
+        if ($c === false || $c === '') {
+            break;
+        }
+        $out->write($c);
+    }
+    fclose($fh);
+    $out->close();
+}
+
 // ---------------------------------------------------------------------------
 // Main
 
@@ -1266,7 +1365,7 @@ function sgp_main()
         $op = isset($hdr['op']) ? (string)$hdr['op'] : '';
         $params = isset($hdr['params']) && is_array($hdr['params']) ? $hdr['params'] : array();
         $in = new SgpIn($req, !empty($hdr['gzip']));
-        $ops = array('info', 'manifest', 'get', 'put', 'upload', 'delete', 'mkdir');
+        $ops = array('info', 'manifest', 'get', 'put', 'upload', 'delete', 'mkdir', 'trash_list', 'trash_get');
         if (!in_array($op, $ops, true)) {
             throw new SgpError('op', 'unknown op: ' . $op);
         }

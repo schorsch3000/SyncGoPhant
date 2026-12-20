@@ -3,6 +3,7 @@
 package syncer
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"sync"
 
 	"syncgophant/internal/ignore"
+	"syncgophant/internal/merge"
 	"syncgophant/internal/plan"
 	"syncgophant/internal/project"
 	"syncgophant/internal/remote"
@@ -33,6 +35,10 @@ type Syncer struct {
 	TTY      bool      // In is interactive: deletes can be confirmed
 	Progress bool      // Err is a terminal: show progress
 	Verbose  bool
+
+	opts    Options
+	histDir string
+	in      *bufio.Reader
 
 	infoOnce sync.Once
 	info     *remote.Info
@@ -59,6 +65,13 @@ func Open(p *project.Project) (*Syncer, error) {
 		P: p, C: c, State: st, Ignore: ignore.New(p.Root),
 		Out: os.Stdout, Err: os.Stderr, In: os.Stdin,
 	}, nil
+}
+
+func (s *Syncer) reader() *bufio.Reader {
+	if s.in == nil {
+		s.in = bufio.NewReader(s.In)
+	}
+	return s.in
 }
 
 // Info returns server info, fetched once per run.
@@ -114,11 +127,19 @@ func (s *Syncer) Analyze(ctx context.Context, scope plan.Scope) (*Analysis, erro
 	for _, e := range local.Errors {
 		fmt.Fprintf(s.Err, "warning: %v\n", e)
 	}
+	s.refreshMtimes(local.Tree)
 	rt, err := s.RemoteTree(ctx, scope, local.IgnoredDirs)
 	if err != nil {
 		return nil, err
 	}
 	pl := plan.Build(s.State.Snapshot(), local.Tree, rt, scope)
+	for i, a := range pl.Actions {
+		if a.Kind == plan.Push && a.Local.Size <= maxBaseSize {
+			if b, err := os.ReadFile(s.P.Abs(a.Path)); err == nil && merge.HasMarkers(b) {
+				pl.Actions[i].Reason += ", contains conflict markers!"
+			}
+		}
+	}
 	return &Analysis{Plan: pl, Local: local, Remote: rt, Scope: scope}, nil
 }
 
@@ -252,5 +273,27 @@ func (s *Syncer) removeBase(rel string) {
 		if os.Remove(d) != nil {
 			break
 		}
+	}
+}
+
+// refreshMtimes stores local mtimes of unchanged files whose mtime was
+// unknown or outdated in the state (e.g. dropped as racy), so the next scan
+// can skip hashing them.
+func (s *Syncer) refreshMtimes(t plan.Tree) {
+	dirty := false
+	for p, e := range t {
+		if e.Type != plan.File || state.Racy(e.Mtime) {
+			continue
+		}
+		f := s.State.Get(p)
+		if f == nil || f.IsDir() || f.Hash != e.Hash || f.LocalMtime == e.Mtime {
+			continue
+		}
+		f.LocalMtime, f.Size = e.Mtime, e.Size
+		s.State.Set(p, f)
+		dirty = true
+	}
+	if dirty {
+		s.State.Save()
 	}
 }

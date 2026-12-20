@@ -1,7 +1,6 @@
 package syncer
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"os"
@@ -19,8 +18,11 @@ import (
 
 // Options control execution.
 type Options struct {
-	DryRun bool
-	Yes    bool // confirm all deletes
+	DryRun       bool
+	Yes          bool           // confirm all deletes
+	Direction    plan.Direction // which side may be written: Up, Down or Both
+	Strategy     Strategy       // conflict handling
+	ForceMarkers bool           // push files containing conflict markers
 }
 
 // Report collects the outcome of an execution.
@@ -28,6 +30,7 @@ type Report struct {
 	mu       sync.Mutex
 	Done     map[plan.Kind]int
 	Problems []string
+	Notes    []string
 }
 
 func newReport() *Report { return &Report{Done: map[plan.Kind]int{}} }
@@ -44,6 +47,12 @@ func (r *Report) problem(format string, args ...any) {
 	r.mu.Unlock()
 }
 
+func (r *Report) note(format string, args ...any) {
+	r.mu.Lock()
+	r.Notes = append(r.Notes, fmt.Sprintf(format, args...))
+	r.mu.Unlock()
+}
+
 // Failed reports whether anything went wrong or was left unresolved.
 func (r *Report) Failed() bool { return len(r.Problems) > 0 }
 
@@ -54,18 +63,29 @@ func (s *Syncer) Execute(ctx context.Context, pl *plan.Plan, opts Options) (*Rep
 		PrintPlan(s.Out, pl, s.Verbose)
 		return rep, nil
 	}
+	s.opts = opts
+	s.histDir = ""
+	s.pruneHistory()
 	byKind := map[plan.Kind][]plan.Action{}
 	for _, a := range pl.Actions {
 		byKind[a.Kind] = append(byKind[a.Kind], a)
 	}
 	defer s.State.Save()
 
-	// Ask for deletes first, so the user isn't interrupted mid-transfer.
+	// Ask first, so the user isn't interrupted mid-transfer: conflicts, then deletes.
+	resolved := s.resolveConflicts(ctx, byKind[plan.Conflict], opts, rep)
 	var deletes []plan.Action
 	for _, k := range []plan.Kind{plan.DeleteLocal, plan.DeleteRemote, plan.RmdirLocal, plan.RmdirRemote} {
 		deletes = append(deletes, byKind[k]...)
 	}
 	approved := s.confirmDeletes(deletes, opts.Yes, rep)
+	for _, a := range resolved {
+		if a.Kind.IsDelete() {
+			approved[a.Kind] = append(approved[a.Kind], a)
+		} else {
+			byKind[a.Kind] = append(byKind[a.Kind], a)
+		}
+	}
 
 	for _, a := range byKind[plan.Record] {
 		s.record(a)
@@ -95,9 +115,6 @@ func (s *Syncer) Execute(ctx context.Context, pl *plan.Plan, opts Options) (*Rep
 	s.rmdirLocal(approved[plan.RmdirLocal], rep)
 	s.rmdirRemote(ctx, approved[plan.RmdirRemote], rep)
 
-	for _, a := range byKind[plan.Conflict] {
-		rep.problem("CONFLICT %s: %s (not resolved)", a.Path, a.Reason)
-	}
 	for _, a := range byKind[plan.Skip] {
 		rep.problem("skipped %s: %s", a.Path, a.Reason)
 	}
@@ -118,7 +135,7 @@ func (s *Syncer) confirmDeletes(list []plan.Action, yes bool, rep *Report) map[p
 		return out
 	}
 	all, quit := yes, false
-	in := bufio.NewReader(s.In)
+	in := s.reader()
 	for _, a := range list {
 		if quit {
 			rep.problem("not deleted: %s %s", a.Kind, a.Path)
@@ -209,15 +226,66 @@ func (s *Syncer) localUnchanged(rel string, want *plan.Entry) bool {
 	if err != nil || !st.Mode().IsRegular() {
 		return false
 	}
-	if st.Size() == want.Size && st.ModTime().UnixNano() == want.Mtime {
+	if st.Size() == want.Size && st.ModTime().UnixNano() == want.Mtime && !state.Racy(want.Mtime) {
 		return true
 	}
 	h, err := scan.HashFile(s.P.Abs(rel))
 	return err == nil && h == want.Hash
 }
 
+// historyDir is the history directory of the current run.
 func (s *Syncer) historyDir() string {
-	return s.P.Path("history", time.Now().Format("20060102-150405"))
+	if s.histDir == "" {
+		s.histDir = s.P.Path("history", time.Now().Format(historyLayout))
+	}
+	return s.histDir
+}
+
+const historyLayout = "20060102-150405"
+
+// backupLocal copies a local file into the history of this run.
+func (s *Syncer) backupLocal(rel string) error {
+	src, err := os.ReadFile(s.P.Abs(rel))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	dst := filepath.Join(s.historyDir(), filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(dst, src, 0o644)
+}
+
+// pruneHistory removes history runs older than history.max_age.
+func (s *Syncer) pruneHistory() {
+	maxAge := 30 * 24 * time.Hour
+	if v := s.P.Config.History.MaxAge; v != "" {
+		if d, err := parseAge(v); err == nil {
+			maxAge = d
+		}
+	}
+	entries, _ := os.ReadDir(s.P.Path("history"))
+	for _, e := range entries {
+		t, err := time.ParseInLocation(historyLayout, e.Name(), time.Local)
+		if err == nil && time.Since(t) > maxAge {
+			os.RemoveAll(s.P.Path("history", e.Name()))
+		}
+	}
+}
+
+// parseAge accepts Go durations and days, e.g. "30d".
+func parseAge(v string) (time.Duration, error) {
+	if strings.HasSuffix(v, "d") {
+		var n int
+		if _, err := fmt.Sscanf(v, "%dd", &n); err != nil {
+			return 0, err
+		}
+		return time.Duration(n) * 24 * time.Hour, nil
+	}
+	return time.ParseDuration(v)
 }
 
 func (s *Syncer) deleteLocal(list []plan.Action, rep *Report) {
@@ -317,6 +385,12 @@ func PrintReport(s *Syncer, rep *Report) {
 		if n := rep.Done[k]; n > 0 {
 			parts = append(parts, fmt.Sprintf("%d %s", n, k))
 		}
+	}
+	if n := rep.Done[plan.Conflict]; n > 0 {
+		parts = append(parts, fmt.Sprintf("%d resolved", n))
+	}
+	for _, n := range rep.Notes {
+		fmt.Fprintln(s.Err, paint(colBlue, "i ")+n)
 	}
 	for _, p := range rep.Problems {
 		fmt.Fprintln(s.Err, paint(colYellow, "! ")+p)

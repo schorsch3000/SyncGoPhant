@@ -261,3 +261,20 @@ func TestIgnoreScopeAndLargeFiles(t *testing.T) {
 		t.Error("ignored remote files pulled")
 	}
 }
+
+func removeFile(t *testing.T, root, rel string) {
+	t.Helper()
+	if err := os.Remove(filepath.Join(root, filepath.FromSlash(rel))); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func globOne(t *testing.T, root, pattern string) string {
+	t.Helper()
+	m, _ := filepath.Glob(filepath.Join(root, filepath.FromSlash(pattern)))
+	if len(m) != 1 {
+		t.Fatalf("glob %s: %v", pattern, m)
+	}
+	b, _ := os.ReadFile(m[0])
+	return string(b)
+}

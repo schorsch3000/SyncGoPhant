@@ -1,12 +1,10 @@
 package cli
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -76,7 +74,44 @@ func newSyncCmd(name string) *cobra.Command {
 	}
 	cmd.Flags().BoolVarP(&opts.DryRun, "dry-run", "n", false, "only show what would be done")
 	cmd.Flags().BoolVarP(&opts.Yes, "yes", "y", false, "confirm all deletes")
+	addStrategyFlags(cmd, &opts, dir != plan.Up)
 	return cmd
+}
+
+type strategyFlags struct{ mine, theirs, merge bool }
+
+var stratFlags = map[*cobra.Command]*strategyFlags{}
+
+// addStrategyFlags adds --mine/--theirs/--merge and --force-markers.
+func addStrategyFlags(cmd *cobra.Command, opts *syncer.Options, withTheirs bool) {
+	sf := &strategyFlags{}
+	stratFlags[cmd] = sf
+	f := cmd.Flags()
+	f.BoolVar(&sf.mine, "mine", false, "resolve conflicts with the local version")
+	if withTheirs {
+		f.BoolVar(&sf.theirs, "theirs", false, "resolve conflicts with the remote version")
+	}
+	f.BoolVar(&sf.merge, "merge", false, "resolve conflicts by 3-way merge (unclean merges are left with markers)")
+	f.BoolVar(&opts.ForceMarkers, "force-markers", false, "push files even if they contain conflict markers")
+	cmd.MarkFlagsMutuallyExclusive("mine", "merge")
+	if withTheirs {
+		cmd.MarkFlagsMutuallyExclusive("mine", "theirs", "merge")
+	}
+}
+
+func strategy(cmd *cobra.Command) syncer.Strategy {
+	sf := stratFlags[cmd]
+	switch {
+	case sf == nil:
+		return syncer.Ask
+	case sf.mine:
+		return syncer.Mine
+	case sf.theirs:
+		return syncer.Theirs
+	case sf.merge:
+		return syncer.Merge
+	}
+	return syncer.Ask
 }
 
 func runSync(cmd *cobra.Command, s *syncer.Syncer, scope plan.Scope, dir plan.Direction, opts syncer.Options) error {
@@ -85,6 +120,10 @@ func runSync(cmd *cobra.Command, s *syncer.Syncer, scope plan.Scope, dir plan.Di
 		return err
 	}
 	pl := an.Plan.ForDirection(dir)
+	opts.Direction = dir
+	if opts.Strategy == syncer.Ask {
+		opts.Strategy = strategy(cmd)
+	}
 	rep, err := s.Execute(cmd.Context(), pl, opts)
 	if err != nil {
 		return err
@@ -159,7 +198,7 @@ func newDiffCmd() *cobra.Command {
 					l = s.P.Abs(a.Path)
 				}
 				fmt.Fprintf(s.Out, "%s\n", headerLine(a.Kind.String()+" "+a.Path+"  ("+a.Reason+")"))
-				runDiff(s, remoteFiles[a.Path], l, "remote/"+a.Path, "local/"+a.Path)
+				syncer.Diff(s.Out, remoteFiles[a.Path], l, "remote/"+a.Path, "local/"+a.Path)
 			}
 			if len(actions) == 0 {
 				fmt.Fprintln(s.Out, "no differences")
@@ -201,7 +240,7 @@ func diffBase(s *syncer.Syncer, scope plan.Scope) error {
 			fmt.Fprintln(s.Out, "(no base copy: binary or too large)")
 			continue
 		}
-		runDiff(s, filepath.Join(s.P.Dir, "base", filepath.FromSlash(p)), abs, "base/"+p, "local/"+p)
+		syncer.Diff(s.Out, filepath.Join(s.P.Dir, "base", filepath.FromSlash(p)), abs, "base/"+p, "local/"+p)
 	}
 	if !any {
 		fmt.Fprintln(s.Out, "no local changes since the last sync")
@@ -214,36 +253,6 @@ func headerLine(s string) string {
 		return "\033[1m" + s + "\033[0m"
 	}
 	return s
-}
-
-// runDiff prints a unified diff; an empty path means the file is absent.
-func runDiff(s *syncer.Syncer, a, b, la, lb string) {
-	if a == "" {
-		a = os.DevNull
-	}
-	if b == "" {
-		b = os.DevNull
-	}
-	out, _ := exec.Command("diff", "-u", "--label", la, "--label", lb, a, b).Output()
-	if bytes.Contains(out, []byte("Binary files")) || bytes.Contains(out[:min(len(out), 8000)], []byte{0}) {
-		fmt.Fprintln(s.Out, "binary files differ")
-		return
-	}
-	for _, line := range strings.SplitAfter(string(out), "\n") {
-		if syncer.Color {
-			switch {
-			case strings.HasPrefix(line, "+++"), strings.HasPrefix(line, "---"):
-				line = "\033[1m" + strings.TrimSuffix(line, "\n") + "\033[0m\n"
-			case strings.HasPrefix(line, "+"):
-				line = "\033[32m" + strings.TrimSuffix(line, "\n") + "\033[0m\n"
-			case strings.HasPrefix(line, "-"):
-				line = "\033[31m" + strings.TrimSuffix(line, "\n") + "\033[0m\n"
-			case strings.HasPrefix(line, "@@"):
-				line = "\033[36m" + strings.TrimSuffix(line, "\n") + "\033[0m\n"
-			}
-		}
-		fmt.Fprint(s.Out, line)
-	}
 }
 
 func newIgnoredCmd() *cobra.Command {

@@ -66,8 +66,19 @@ func (s *State) Get(path string) *File {
 	return nil
 }
 
-// Set stores the entry for path.
+// RacyWindow: a file modified this recently may change again without its
+// mtime changing (timestamp granularity), so its mtime can't be trusted.
+const RacyWindow = 2 * time.Second
+
+// Racy reports whether a local mtime (ns) is too recent to be trusted.
+func Racy(mtime int64) bool { return mtime > time.Now().Add(-RacyWindow).UnixNano() }
+
+// Set stores the entry for path. A racy local mtime is dropped, so the next
+// scan rehashes the file.
 func (s *State) Set(path string, f *File) {
+	if Racy(f.LocalMtime) {
+		f.LocalMtime = 0
+	}
 	s.mu.Lock()
 	s.Files[path] = f
 	s.mu.Unlock()

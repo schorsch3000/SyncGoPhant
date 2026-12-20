@@ -539,17 +539,30 @@ CONFLICT templates/cart.twig (changed local + remote, remote changed 14:02)
   [m]ine  [t]heirs  [3]-way merge  [d]iff  [s]kip  [M]ine for all  [T]heirs for all  [q]uit
 ```
 
-- **mine**: push the local version (CAS against the remote hash we just saw). The overwritten remote version goes to `.sgp/history/` and server trash.
-- **theirs**: pull the remote version. The local version goes to `.sgp/history/`.
+- **mine**: push the local version (CAS against the remote hash we just saw). The overwritten remote version goes to the server trash. For delete-vs-modify conflicts, mine means "delete remote" or "upload as new".
+- **theirs**: pull the remote version. The local version goes to `.sgp/history/`. For modify-vs-delete, theirs means "delete local" (also kept in the history).
 - **3-way merge**:
-  - builtin: `git merge-file -p local base remote` (works without a git repo). A clean merge writes the result; otherwise writes conflict markers into the local file.
-  - external tool: `merge.tool` with `{base} {local} {remote} {merged}` placeholders, auto-detected (meld, kdiff3, vimdiff, VS Code, PhpStorm).
-  - After merging, base is set to the remote version. The merged file is then simply "locally changed" and goes up on the next push — same semantics as git.
+  - builtin: `git merge-file -p local base remote` (works without a git repo; `diff3 -m` as fallback). Base is the stored copy from the last sync; without one (added on both sides), everything that differs conflicts.
+  - external tool: `merge.tool` (`auto`, a known name, or a template with `{base} {local} {remote} {merged}`; `{merged}` is pre-filled with the builtin result). Known: meld, kdiff3, vimdiff, nvimdiff, VS Code, PhpStorm, IDEA. Started automatically when the builtin merge has conflicts, or directly with `[e]`.
+  - After merging, base is set to the remote version. A clean result is pushed right away (if the command may write remotely); a result with markers stays local as a normal local change.
 - Binary files: only mine / theirs / skip.
-- **Conflict-marker guard**: `push` refuses files containing `<<<<<<<`, `=======`, `>>>>>>>` lines (override with `--force-markers`).
-- Non-interactive: `--mine`, `--theirs`, `--merge` (falls back to skip if not clean), default skip with a non-zero exit code.
+- **Direction rules**: `pull` never writes remotely, `push` never downloads.
+  - `pull`: mine means *keep mine*: base is set to the remote version, so the local file shows up as a pending push.
+  - `push`: theirs is not offered.
+  - `sync` and `resolve`: everything.
+- **Conflict-marker guard**: `push` refuses files containing conflict markers (override with `--force-markers`). `status` flags them.
+- Non-interactive: `--mine`, `--theirs`, `--merge` (unclean merges are written with markers), default skip with a non-zero exit code.
+- Conflicts are computed on every run, not stored. `sgp resolve [paths]` handles only conflicts.
 
-Unresolved conflicts are recorded in the state, so `sgp status` and completion know about them.
+### History and restore
+
+- `.sgp/history/<time>/<path>`: local versions replaced or deleted by sgp, pruned after `history.max_age` (default 30d).
+- Server trash (`SGP_DATA_DIR/trash/<utc time>-<rand>/<path>.php`, guarded): remote versions replaced or deleted by sgp, pruned after 30 days (at most once per hour).
+- `sgp history [paths]` lists both (`--local` for offline); `sgp restore <path> <id> [-o file]` writes a version into the working copy (the current one goes to the history). Push afterwards to publish it.
+
+### Racy timestamps
+
+A file changed within the filesystem's timestamp granularity may keep its mtime and size. Like git, sgp never trusts an mtime younger than 2 seconds for its fast path: such entries are rehashed and their mtime is stored once it is old enough.
 
 ---
 
@@ -702,11 +715,11 @@ Optional, only active when `ftp:` is configured.
 
 ## 19. Milestones
 
-1. **Foundation**
+1. **Foundation** (done)
    helper: envelope, `info`, `manifest` (hash cache, shards), `get` (tar stream), `put` (tar stream + CAS), `delete`
    CLI: `init`, `clone`, `status`, `diff`, `pull`, `push`, `sync`, `.sgpignore`, `ignored`, `check-ignore`, `--dry-run`, confirm with all
-2. **Conflicts**
-   mine / theirs / 3-way merge (builtin + external), `resolve`, conflict-marker guard, history, server trash
+2. **Conflicts** (done)
+   mine / theirs / 3-way merge (builtin + external), `resolve`, conflict-marker guard, history, server trash, `history`/`restore`
 3. **Comfort**
    completion (dynamic, with network timeout), rules/modes, `probe`, compression strategy, chunked upload, resumable download, lint
 4. **Watch**

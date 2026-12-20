@@ -461,3 +461,46 @@ func (c *Client) Mkdir(ctx context.Context, paths []string) ([]Result, error) {
 	}
 	return c.results(raw)
 }
+
+// TrashEntry is a file version kept in the helper's trash.
+type TrashEntry struct {
+	ID   string `json:"id"` // trash batch, named by UTC time: YYYYMMDD-HHMMSS-xxxxxx
+	Path string `json:"p"`
+	Size int64  `json:"s"`
+}
+
+// TrashList lists trash entries under prefix (project-relative).
+func (c *Client) TrashList(ctx context.Context, prefix string, fn func(TrashEntry) error) error {
+	r, err := c.call(ctx, "trash_list", map[string]any{"prefix": c.full(prefix)}, false, nil)
+	if err != nil {
+		return err
+	}
+	defer r.body.Close()
+	sc := bufio.NewScanner(r.body)
+	sc.Buffer(make([]byte, 64<<10), 16<<20)
+	for sc.Scan() {
+		var e TrashEntry
+		if err := json.Unmarshal(sc.Bytes(), &e); err != nil {
+			return fmt.Errorf("trash list: %w", err)
+		}
+		p, ok := c.rel(e.Path)
+		if !ok || p == "" {
+			continue
+		}
+		e.Path = p
+		if err := fn(e); err != nil {
+			return err
+		}
+	}
+	return sc.Err()
+}
+
+// TrashGet returns the content of a trash entry.
+func (c *Client) TrashGet(ctx context.Context, id, p string) ([]byte, error) {
+	r, err := c.call(ctx, "trash_get", map[string]any{"id": id, "path": c.full(p)}, false, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer r.body.Close()
+	return io.ReadAll(r.body)
+}

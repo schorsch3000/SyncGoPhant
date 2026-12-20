@@ -90,6 +90,9 @@ type Action struct {
 	Local  *Entry
 	Remote *Entry
 	Base   *state.File
+
+	Backup   bool // keep the local version in the history before replacing it
+	Explicit bool // chosen by the user (conflict resolution): no delete confirmation
 }
 
 // Size returns the bytes transferred by the action.

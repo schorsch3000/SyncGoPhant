@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"syncgophant/internal/merge"
 	"syncgophant/internal/plan"
 	"syncgophant/internal/project"
 	"syncgophant/internal/remote"
@@ -210,6 +211,12 @@ func (s *Syncer) receive(a plan.Action, r io.Reader, tmpDir string, rep *Report)
 		rep.problem("pull %s: changed locally meanwhile, not overwritten", a.Path)
 		return nil
 	}
+	if a.Backup {
+		if err := s.backupLocal(a.Path); err != nil {
+			rep.problem("pull %s: cannot keep local version: %v", a.Path, err)
+			return nil
+		}
+	}
 	dst := s.P.Abs(a.Path)
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		rep.problem("pull %s: %v", a.Path, err)
@@ -346,6 +353,10 @@ func (s *Syncer) pushBatch(ctx context.Context, b *batch, rep *Report, prog *pro
 		p, err := s.readForPush(a)
 		if err != nil {
 			rep.problem("push %s: %v", a.Path, err)
+			continue
+		}
+		if !s.opts.ForceMarkers && merge.HasMarkers(p.data) {
+			rep.problem("push %s: contains conflict markers; resolve them first (or --force-markers)", a.Path)
 			continue
 		}
 		items = append(items, p)

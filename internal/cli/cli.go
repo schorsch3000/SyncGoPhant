@@ -67,6 +67,7 @@ remote change unknowingly.`,
 		newInitCmd(), newCloneCmd(), newInfoCmd(),
 		newStatusCmd(), newDiffCmd(),
 		newSyncCmd("pull"), newSyncCmd("push"), newSyncCmd("sync"),
+		newResolveCmd(), newHistoryCmd(), newRestoreCmd(),
 		newIgnoredCmd(), newCheckIgnoreCmd(),
 		newHelperCmd(),
 	)
