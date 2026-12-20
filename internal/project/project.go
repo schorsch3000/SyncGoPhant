@@ -15,6 +15,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	"syncgophant/internal/ftpx"
 	"syncgophant/internal/ignore"
 	"syncgophant/internal/remote"
 )
@@ -79,6 +80,7 @@ type Config struct {
 		Root  string `yaml:"root"`   // project subtree within the helper's jail
 		KeyID string `yaml:"key_id"` // default k1
 	} `yaml:"remote"`
+	FTP     *ftpx.Config  `yaml:"ftp,omitempty"` // optional: only for installing/repairing the helper
 	Include []string      `yaml:"include,omitempty"`
 	Rules   []ignore.Rule `yaml:"rules,omitempty"`
 	Lint    struct {

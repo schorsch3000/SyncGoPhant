@@ -409,19 +409,20 @@ request / response body:
 
 | Op | Purpose |
 |---|---|
-| `info` | PHP version, limits (`max_execution_time`, `post_max_size`, `upload_max_filesize`, `memory_limit`), available functions (`exec`, zlib, openssl), helper version, server time |
-| `manifest` | list files under a prefix with size, mtime, mode, sha1; supports sharding |
-| `get` | stream a tar of the requested paths; single files can start at an offset (resume) |
-| `put` | accept a tar stream, write atomically with compare-and-swap |
-| `upload-begin` / `upload-chunk` / `upload-commit` | chunked upload for large files |
-| `delete` | delete with compare-and-swap; moves to trash instead of unlinking |
-| `mkdir`, `rename`, `chmod` | needed when running without FTP |
+| `info` | PHP version, limits (`max_execution_time`, `post_max_size`, `upload_max_filesize`, `memory_limit`), features (lint, zlib, exec), helper version, server time |
+| `manifest` | list files under one or more prefixes with size, mtime, mode, sha1; sharding, excluded directories |
+| `get` | stream a tar of the requested paths |
 | `read` | stream one file from an offset (resumable downloads) |
+| `put` | accept a tar stream, write atomically with compare-and-swap and optional syntax check |
+| `upload` | chunked upload of a large file (offset, final chunk commits with compare-and-swap) |
+| `delete` | delete files (compare-and-swap, moved to trash) and empty directories |
+| `mkdir` | create directories |
 | `echo` | consume a body, send back N bytes (probe) |
 | `trash_list` / `trash_get` | list and fetch versions in the server trash |
-| `journal` | read the server-side journal since a given id |
-| `lock` / `unlock` | advisory locks (multi-user) |
-| `self-update` | replace `sgp.php` safely |
+| `journal` | journal entries: latest per path, or since a time |
+| `locks` / `lock` | list, set and release advisory locks |
+| `key` | list, add, remove keys |
+| `self_update` | stage, commit or abort a new helper |
 
 ### Manifest and hash cache
 
@@ -465,11 +466,20 @@ Hashing 21k files on every status is the expensive part, not the transfer of the
 
 ### Self-update
 
-`sgp helper update`: upload the new helper as `sgp.php.new`, self-test it via HTTP (`info` with new version), then rename `sgp.php` → `sgp.php.bak`, `sgp.php.new` → `sgp.php`. If the self-test fails, the old helper stays active. Important because without FTP a broken helper could not be repaired by the tool.
+`sgp helper update` (op `self_update`):
+
+1. **stage**: the new helper is written next to the current one as `sgp.new-<random>.php` (a reserved name: never listed or written by file ops; stale ones are removed after an hour).
+2. The client calls `info` on the staged file's URL and checks the version.
+3. **commit** (on the old helper): copy `sgp.php` → `sgp.php.bak` (not executable as PHP), rename the staged file to `sgp.php`, invalidate the opcache.
+4. The client calls `info` on the normal URL again.
+
+If the self-test fails, the staged file is removed (**abort**) and the old helper stays active. Important because without FTP a broken helper could not be repaired by the tool.
+
+`sgp helper rotate-key` replaces the client's secret. For the key in the helper file, the new secret is written to `.sgp/secret.new` first, the helper re-rendered with it and installed as above (the staged helper is tested with the new secret), and only then `.sgp/secret` replaced. For keys added with `sgp key add`, the key in the data dir is replaced the same way.
 
 ### Bootstrap
 
-Without FTP, the helper is uploaded manually once (hoster file manager, etc.). `sgp init` renders it with a fresh key and tells the user where to put it. With FTP configured, `sgp helper install` uploads it automatically.
+Without FTP, the helper is uploaded manually once (hoster file manager, etc.). `sgp init` renders it with a fresh key to `.sgp/sgp.php` and tells the user where to put it. With an `ftp:` section, `sgp helper install` uploads it (temp name + rename) and checks that it answers; that is also the repair path for a broken helper.
 
 ---
 
@@ -692,25 +702,33 @@ Typical signatures: 403 with a hoster error page, 406, 501, a reset connection, 
 
 ---
 
-## 16. Multi-user preparation
+## 16. Multiple users
 
-Currently single user, but cheap to prepare:
-
-- **Journal**: the helper appends every write (`id, time, user, op, path, old hash, new hash`) to `SGP_DATA_DIR/journal`. `sgp status` and the conflict prompt can show "changed by Anna, 5 min ago". The watch poller can ask "what changed since journal id X" instead of polling the whole manifest.
-- **User identity**: one key per user (`SGP_KEYS = ['dirk' => '...', 'anna' => '...']`), so the journal knows who did what and keys can be revoked individually.
-- **Advisory locks**: `sgp lock <path>` → others get warned in status/push/watch. Purely social, not enforced.
-- The full manifest scan always stays as the source of truth, because someone may edit through plain FTP or the hoster's file manager and bypass the journal.
+- **Keys**: one key per user. The key id is the user's name (`sgp init` defaults to `$USER`). The key in the helper file is the admin's; more are added with `sgp key add <id>` (stored guarded in the data dir as `keys.php`, so helper updates keep them). `sgp key list`, `sgp key remove <id>` (revokes immediately). All keys have the same rights.
+- **Journal**: every write (put, delete, mkdir, rmdir, helper update) is appended to `SGP_DATA_DIR/journal.php` with time, user, path, old and new hash; rotated at 4 MB (one old file kept).
+  - `sgp log [path] [--since 7d]` shows it.
+  - `status`, `pull`, `push` and `sync` annotate remote changes: `pull hello.txt modified (by anna, 5m ago)` — only if the journal's last entry matches the remote content.
+- **Advisory locks**: `sgp lock <paths> [-m why]`, `sgp unlock`, `sgp locks`. A lock on a directory covers its content. Others see `(locked by …)` in status; their pushes and remote deletes of locked paths are held with a message unless `--ignore-locks`. Only the holder can unlock, others need `--force`. Locks are not enforced by the helper itself.
+- The full manifest scan stays the source of truth, because someone may edit through plain FTP or the hoster's file manager and bypass the journal.
 
 ---
 
-## 17. FTP fallback
+## 17. FTP
 
-Optional, only active when `ftp:` is configured.
+Optional, only active when the `ftp:` section is configured:
 
-- Used for `sgp helper install` (bootstrap), and as transport with `--transport ftp` when the helper is unavailable.
-- Listing via MLSD walk with several parallel connections; change detection by size + mtime (less reliable than hashes, so a "both changed" on FTP downloads the remote file and compares content before declaring a conflict).
-- Uploads to a temp name + RNFR/RNTO (atomic-ish). Re-check size/mtime right before the rename (best-effort CAS; FTP can't do better).
-- Library: `github.com/jlaffaye/ftp`.
+```yaml
+ftp:
+  host: ftp.example.com
+  port: 21                # default 21 (990 for implicit TLS)
+  user: web123
+  tls: explicit           # explicit (default) | implicit | none
+  dir: /htdocs            # directory of the helper on the FTP server
+  insecure_skip_verify: false
+```
+
+- Used for `sgp helper install`: first install and repair of the helper. Password from `$SGP_FTP_PASSWORD` or prompted.
+- Not implemented: syncing over FTP. All syncing goes through the helper; with a working helper there is no need for it, and FTP can't do hashes or compare-and-swap.
 
 ---
 
@@ -739,8 +757,8 @@ Optional, only active when `ftp:` is configured.
    completion (dynamic, network budget with cache fallback and background refresh), rules/modes with `hold`, `rules` command, `probe` with multipart fallback, adaptive upload limits (split on 413), resumable downloads, server-side lint
 4. **Watch** (done)
    inotify + debounce, remote poll, auto-pull, auto-merge, notifications
-5. **Extras**
-   FTP fallback, journal, per-user keys, locks, helper self-update and key rotation, `plan`/`apply`
+5. **Extras** (done)
+   helper self-update and key rotation, per-user keys, journal with annotations, advisory locks, `plan`/`apply`, FTP install/repair of the helper (no FTP sync transport)
 
 ---
 

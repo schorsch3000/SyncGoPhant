@@ -15,7 +15,7 @@ const SGP_ALLOW_IPS = array();        // empty = any
 //SGP_CONFIG_END
 // ---- end of configuration ----
 
-const SGP_VERSION = '0.1.0';
+const SGP_VERSION = '0.2.0';
 const SGP_PROTOCOL = 1;
 const SGP_MAX_FRAME = 1048576;
 const SGP_GUARD = "<?php exit; ?>\n";
@@ -278,11 +278,38 @@ class SgpSealer
 // ---------------------------------------------------------------------------
 // Paths
 
+function sgp_data_path()
+{
+    $data = SGP_DATA_DIR;
+    if ($data === '' || $data[0] !== '/') {
+        $data = dirname(__FILE__) . '/' . $data;
+    }
+    return $data;
+}
+
+// sgp_all_keys returns the keys from the helper file plus the ones added
+// with key_add (stored in the data dir). Keys in the file win.
+function sgp_all_keys()
+{
+    $keys = SGP_KEYS;
+    $raw = sgp_guarded_read(sgp_data_path() . '/keys.php');
+    $extra = $raw === null ? null : json_decode($raw, true);
+    if (is_array($extra)) {
+        foreach ($extra as $id => $k) {
+            if (!isset($keys[$id])) {
+                $keys[$id] = $k;
+            }
+        }
+    }
+    return $keys;
+}
+
 class SgpPaths
 {
     public $root;
     public $data;
     public $self;
+    public $stage; // prefix of staged helper updates
 
     public function __construct()
     {
@@ -292,15 +319,13 @@ class SgpPaths
         if ($this->root === false) {
             throw new SgpError('config', 'SGP_ROOT does not exist');
         }
-        $data = SGP_DATA_DIR;
-        if ($data === '' || $data[0] !== '/') {
-            $data = $dir . '/' . $data;
-        }
+        $data = sgp_data_path();
         if (!is_dir($data) && !@mkdir($data, 0755, true) && !is_dir($data)) {
             throw new SgpError('config', 'cannot create data dir');
         }
         $this->data = realpath($data);
         $this->self = realpath(__FILE__);
+        $this->stage = substr($this->self, 0, -4) . '.new-';
         $this->protectDataDir();
     }
 
@@ -345,7 +370,7 @@ class SgpPaths
         if ($abs === $this->data || strpos($abs, $this->data . '/') === 0) {
             return true;
         }
-        return $abs === $this->self || $abs === $this->self . '.bak' || $abs === $this->self . '.new';
+        return $abs === $this->self || $abs === $this->self . '.bak' || strpos($abs, $this->stage) === 0;
     }
 
     // safe validates $rel for writing: no reserved target, no symlink in any existing component.
@@ -704,8 +729,56 @@ function sgp_lint($file)
     return null;
 }
 
+// ---------------------------------------------------------------------------
+// Journal: every write is appended as one JSON line.
+
+const SGP_JOURNAL_MAX = 4194304;
+
+function sgp_journal($paths, $op, $rel, $old, $new)
+{
+    $file = $paths->data . '/journal.php';
+    $line = json_encode(array('t' => time(), 'u' => isset($GLOBALS['sgp_user']) ? $GLOBALS['sgp_user'] : '',
+            'op' => $op, 'p' => $rel, 'o' => $old, 'n' => $new), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n";
+    $lock = sgp_lock($paths, 'journal');
+    try {
+        clearstatcache(true, $file);
+        if (is_file($file) && filesize($file) > SGP_JOURNAL_MAX) {
+            @rename($file, $paths->data . '/journal.1.php');
+        }
+        $fh = @fopen($file, 'ab');
+        if ($fh !== false) {
+            if (fstat($fh)['size'] === 0) {
+                fwrite($fh, SGP_GUARD);
+            }
+            fwrite($fh, $line);
+            fclose($fh);
+        }
+    } finally {
+        sgp_unlock($lock);
+    }
+}
+
+// sgp_journal_entries returns all journal entries, oldest first.
+function sgp_journal_entries($paths)
+{
+    $out = array();
+    foreach (array('journal.1.php', 'journal.php') as $f) {
+        $raw = sgp_guarded_read($paths->data . '/' . $f);
+        if ($raw === null) {
+            continue;
+        }
+        foreach (explode("\n", $raw) as $line) {
+            $e = json_decode($line, true);
+            if (is_array($e)) {
+                $out[] = $e;
+            }
+        }
+    }
+    return $out;
+}
+
 // sgp_commit atomically replaces $rel with $tmp if the current content matches $expect.
-function sgp_commit($paths, $rel, $abs, $tmp, $expect)
+function sgp_commit($paths, $rel, $abs, $tmp, $expect, $newHash)
 {
     $lock = sgp_lock($paths, 'commit');
     try {
@@ -726,6 +799,7 @@ function sgp_commit($paths, $rel, $abs, $tmp, $expect)
     } finally {
         sgp_unlock($lock);
     }
+    sgp_journal($paths, 'put', $rel, $cur, $newHash);
     clearstatcache(true, $abs);
     $st = stat($abs);
     return array('status' => 'ok', 'size' => $st['size'], 'mtime' => $st['mtime'],
@@ -1090,7 +1164,7 @@ function op_put($paths, $p, $in, $out)
             continue;
         }
         try {
-            $r = sgp_commit($paths, $rel, $abs, $tmp, $expect);
+            $r = sgp_commit($paths, $rel, $abs, $tmp, $expect, $got);
             $r['path'] = $rel;
             $r['hash'] = $got;
             $results[] = $r;
@@ -1195,7 +1269,7 @@ function op_upload($paths, $p, $in, $out)
         $out->close();
         return;
     }
-    $r = sgp_commit($paths, $rel, $abs, $tmp, $expect);
+    $r = sgp_commit($paths, $rel, $abs, $tmp, $expect, $got);
     $r['path'] = $rel;
     $r['hash'] = $got;
     $out->header(array('ok' => true, 'result' => $r));
@@ -1220,6 +1294,7 @@ function op_delete($paths, $p, $in, $out)
                 } elseif (!@rmdir($abs)) {
                     throw new SgpError('io', 'cannot remove directory');
                 } else {
+                    sgp_journal($paths, 'rmdir', $rel, 'dir', '-');
                     $results[] = array('path' => $rel, 'status' => 'ok');
                 }
                 continue;
@@ -1240,10 +1315,15 @@ function op_delete($paths, $p, $in, $out)
                     if (!@unlink($abs)) {
                         throw new SgpError('io', 'cannot delete file');
                     }
+                    $deleted = $cur;
                     $results[] = array('path' => $rel, 'status' => 'ok');
                 }
             } finally {
                 sgp_unlock($lock);
+            }
+            if (isset($deleted)) {
+                sgp_journal($paths, 'delete', $rel, $deleted, '-');
+                unset($deleted);
             }
         } catch (SgpError $err) {
             $results[] = array('path' => $rel, 'status' => 'error', 'code' => $err->codeName, 'error' => $err->getMessage());
@@ -1262,6 +1342,9 @@ function op_mkdir($paths, $p, $in, $out)
             $abs = $paths->safe($rel);
             $existed = is_dir($abs);
             $paths->mkdirs($rel);
+            if (!$existed) {
+                sgp_journal($paths, 'mkdir', $rel, '-', 'dir');
+            }
             $st = stat($abs);
             $results[] = array('path' => $rel, 'status' => $existed ? 'exists' : 'ok',
                 'mode' => sprintf('%04o', $st['mode'] & 07777), 'mtime' => $st['mtime']);
@@ -1323,6 +1406,193 @@ function op_echo($paths, $p, $in, $out)
         $out->write($k === 65536 ? $chunk : substr($chunk, 0, $k));
         $back -= $k;
     }
+    $out->close();
+}
+
+// op_journal returns journal entries: the latest one per path for `paths`,
+// or all entries since `since` under `prefix` (at most `limit`, newest last).
+function op_journal($paths, $p, $in, $out)
+{
+    $entries = sgp_journal_entries($paths);
+    $out->header(array('ok' => true));
+    if (isset($p['paths'])) {
+        $want = array();
+        foreach ((array)$p['paths'] as $x) {
+            $want[(string)$x] = true;
+        }
+        $latest = array();
+        foreach ($entries as $e) {
+            if (isset($want[$e['p']])) {
+                $latest[$e['p']] = $e;
+            }
+        }
+        $entries = array_values($latest);
+    } else {
+        $since = isset($p['since']) ? (int)$p['since'] : 0;
+        $prefix = isset($p['prefix']) ? (string)$p['prefix'] : '';
+        $sel = array();
+        foreach ($entries as $e) {
+            if ($e['t'] >= $since && ($prefix === '' || $e['p'] === $prefix || strpos($e['p'], $prefix . '/') === 0)) {
+                $sel[] = $e;
+            }
+        }
+        $limit = isset($p['limit']) ? max(1, (int)$p['limit']) : 1000;
+        $entries = array_slice($sel, -$limit);
+    }
+    foreach ($entries as $e) {
+        $out->write(json_encode($e, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n");
+    }
+    $out->close();
+}
+
+// ---------------------------------------------------------------------------
+// Advisory locks: purely informational, sgp warns and skips pushes.
+
+function sgp_read_locks($paths)
+{
+    $raw = sgp_guarded_read($paths->data . '/locks.php');
+    $l = $raw === null ? null : json_decode($raw, true);
+    return is_array($l) ? $l : array();
+}
+
+function op_locks($paths, $p, $in, $out)
+{
+    $out->header(array('ok' => true, 'locks' => (object)sgp_read_locks($paths), 'user' => $GLOBALS['sgp_user']));
+    $out->close();
+}
+
+function op_lock($paths, $p, $in, $out)
+{
+    $unlock = !empty($p['unlock']);
+    $force = !empty($p['force']);
+    $user = $GLOBALS['sgp_user'];
+    $results = array();
+    $lock = sgp_lock($paths, 'locks');
+    try {
+        $locks = sgp_read_locks($paths);
+        foreach (isset($p['paths']) ? (array)$p['paths'] : array() as $rel) {
+            $rel = (string)$rel;
+            $paths->check($rel);
+            $cur = isset($locks[$rel]) ? $locks[$rel] : null;
+            if ($cur !== null && $cur['u'] !== $user && !$force) {
+                $results[] = array('path' => $rel, 'status' => 'locked', 'error' => 'locked by ' . $cur['u']);
+                continue;
+            }
+            if ($unlock) {
+                unset($locks[$rel]);
+            } else {
+                $locks[$rel] = array('u' => $user, 't' => time(), 'm' => isset($p['message']) ? (string)$p['message'] : '');
+            }
+            $results[] = array('path' => $rel, 'status' => 'ok');
+        }
+        sgp_guarded_write($paths->data . '/locks.php', json_encode((object)$locks, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+    } finally {
+        sgp_unlock($lock);
+    }
+    $out->header(array('ok' => true, 'results' => $results));
+    $out->close();
+}
+
+// ---------------------------------------------------------------------------
+// Keys
+
+function sgp_write_keys($paths, $keys)
+{
+    if (!sgp_guarded_write($paths->data . '/keys.php', json_encode((object)$keys))) {
+        throw new SgpError('io', 'cannot write keys');
+    }
+}
+
+function op_key($paths, $p, $in, $out)
+{
+    $action = isset($p['action']) ? (string)$p['action'] : 'list';
+    $builtin = SGP_KEYS;
+    $raw = sgp_guarded_read($paths->data . '/keys.php');
+    $extra = $raw === null ? array() : json_decode($raw, true);
+    if (!is_array($extra)) {
+        $extra = array();
+    }
+    $id = isset($p['id']) ? (string)$p['id'] : '';
+    if ($action !== 'list' && !preg_match('/^[A-Za-z0-9_.@-]{1,64}$/', $id)) {
+        throw new SgpError('key', 'invalid key id');
+    }
+    if ($action !== 'list' && isset($builtin[$id])) {
+        throw new SgpError('key', 'key ' . $id . ' is in the helper file; change it with sgp helper rotate-key or helper update');
+    }
+    if ($action === 'add') {
+        $secret = isset($p['secret']) ? (string)$p['secret'] : '';
+        $bin = base64_decode($secret, true);
+        if ($bin === false || strlen($bin) < 16) {
+            throw new SgpError('key', 'invalid secret');
+        }
+        if (isset($extra[$id]) && $id !== $GLOBALS['sgp_user'] && empty($p['replace'])) {
+            throw new SgpError('key', 'key ' . $id . ' exists');
+        }
+        $extra[$id] = $secret;
+        sgp_write_keys($paths, $extra);
+    } elseif ($action === 'remove') {
+        if (!isset($extra[$id])) {
+            throw new SgpError('key', 'no such key');
+        }
+        unset($extra[$id]);
+        sgp_write_keys($paths, $extra);
+    }
+    $out->header(array('ok' => true, 'builtin' => array_keys($builtin), 'added' => array_keys($extra), 'user' => $GLOBALS['sgp_user']));
+    $out->close();
+}
+
+// ---------------------------------------------------------------------------
+// Self update: stage a new helper next to this one (the client tests it over
+// HTTP), then commit (backup + rename) or abort.
+
+function op_self_update($paths, $p, $in, $out)
+{
+    $action = isset($p['action']) ? (string)$p['action'] : '';
+    $dir = dirname($paths->self);
+    $prefix = basename($paths->stage);
+    foreach ((array)@glob($paths->stage . '*.php') as $f) {
+        if (is_string($f) && @filemtime($f) < time() - 3600) {
+            @unlink($f);
+        }
+    }
+    if ($action === 'stage') {
+        $src = '';
+        while (($c = $in->read(1048576)) !== '') {
+            $src .= $c;
+        }
+        if (sha1($src) !== (isset($p['sha1']) ? (string)$p['sha1'] : '') || strpos($src, '<?php') !== 0) {
+            throw new SgpError('integrity', 'invalid helper source');
+        }
+        $name = $prefix . bin2hex(random_bytes(6)) . '.php';
+        if (@file_put_contents($dir . '/' . $name, $src) !== strlen($src)) {
+            throw new SgpError('io', 'cannot write staged helper');
+        }
+        @chmod($dir . '/' . $name, fileperms($paths->self) & 0777);
+        $out->header(array('ok' => true, 'name' => $name));
+        $out->close();
+        return;
+    }
+    $name = isset($p['name']) ? (string)$p['name'] : '';
+    if (!preg_match('/^' . preg_quote($prefix, '/') . '[a-f0-9]{12}\.php$/', $name) || !is_file($dir . '/' . $name)) {
+        throw new SgpError('missing', 'no such staged helper');
+    }
+    if ($action === 'abort') {
+        @unlink($dir . '/' . $name);
+    } elseif ($action === 'commit') {
+        if (!@copy($paths->self, $paths->self . '.bak')) {
+            throw new SgpError('io', 'cannot back up the current helper');
+        }
+        if (!@rename($dir . '/' . $name, $paths->self)) {
+            throw new SgpError('io', 'cannot replace the helper');
+        }
+        if (function_exists('opcache_invalidate')) {
+            @opcache_invalidate($paths->self, true);
+        }
+        sgp_journal($paths, 'helper-update', basename($paths->self), '', '');
+    } else {
+        throw new SgpError('protocol', 'unknown action');
+    }
+    $out->header(array('ok' => true));
     $out->close();
 }
 
@@ -1434,7 +1704,7 @@ function sgp_main()
         }
         $keyId = sgp_read_exact($stdin, ord($magic[4]));
         $salt = sgp_read_exact($stdin, 16);
-        $keys = SGP_KEYS;
+        $keys = sgp_all_keys();
         if (!isset($keys[$keyId])) {
             sgp_404();
         }
@@ -1451,6 +1721,7 @@ function sgp_main()
     }
 
     // Authenticated from here on.
+    $GLOBALS['sgp_user'] = $keyId;
     @set_time_limit(0);
     while (ob_get_level() > 0) {
         ob_end_clean();
@@ -1467,7 +1738,8 @@ function sgp_main()
         $op = isset($hdr['op']) ? (string)$hdr['op'] : '';
         $params = isset($hdr['params']) && is_array($hdr['params']) ? $hdr['params'] : array();
         $in = new SgpIn($req, !empty($hdr['gzip']));
-        $ops = array('info', 'manifest', 'get', 'put', 'upload', 'delete', 'mkdir', 'read', 'echo', 'trash_list', 'trash_get');
+        $ops = array('info', 'manifest', 'get', 'put', 'upload', 'delete', 'mkdir', 'read', 'echo', 'trash_list', 'trash_get',
+            'journal', 'locks', 'lock', 'key', 'self_update');
         if (!in_array($op, $ops, true)) {
             throw new SgpError('op', 'unknown op: ' . $op);
         }

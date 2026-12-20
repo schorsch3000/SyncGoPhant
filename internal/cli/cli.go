@@ -72,6 +72,8 @@ remote change unknowingly.`,
 		newResolveCmd(), newHistoryCmd(), newRestoreCmd(), newWatchCmd(),
 		newIgnoredCmd(), newCheckIgnoreCmd(),
 		newHelperCmd(), newProbeCmd(), newRulesCmd(), newRefreshCmd(),
+		newPlanCmd(), newApplyCmd(),
+		newKeyCmd(), newLogCmd(), newLockCmd(false), newLockCmd(true), newLocksCmd(),
 	)
 	setupCompletion(root)
 	return root
@@ -114,6 +116,7 @@ func openSyncer() (*syncer.Syncer, error) {
 		return nil, err
 	}
 	s.Verbose = g.verbose
+	s.Annotate = true
 	s.TTY = isTerminal(os.Stdin)
 	s.Progress = isTerminal(os.Stderr)
 	return s, nil

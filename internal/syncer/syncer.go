@@ -48,6 +48,11 @@ type Syncer struct {
 
 	// Shards overrides manifest.shards (watch mode uses 1 for small scopes).
 	Shards int
+	// Annotate adds journal authors and locks to plan reasons (status etc.).
+	Annotate bool
+
+	locks    map[string]remote.Lock
+	lockUser string
 
 	infoOnce sync.Once
 	info     *remote.Info
@@ -175,6 +180,10 @@ func (s *Syncer) Analyze(ctx context.Context, scope plan.Scope) (*Analysis, erro
 	}
 	pl := plan.Build(s.State.Snapshot(), local.Tree, rt, scope)
 	s.applyModes(pl)
+	s.locks = nil
+	if s.Annotate {
+		s.annotate(ctx, pl)
+	}
 	for i, a := range pl.Actions {
 		if a.Kind == plan.Push && a.Local.Size <= maxBaseSize {
 			if b, err := os.ReadFile(s.P.Abs(a.Path)); err == nil && merge.HasMarkers(b) {

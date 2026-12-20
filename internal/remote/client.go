@@ -577,3 +577,158 @@ func (c *Client) Echo(ctx context.Context, payload []byte, back int64) (received
 	n, err := io.Copy(io.Discard, r.body)
 	return h.Received, n, err
 }
+
+// JournalEntry is one write recorded by the helper.
+type JournalEntry struct {
+	Time int64  `json:"t"`
+	User string `json:"u"`
+	Op   string `json:"op"` // put, delete, mkdir, rmdir, helper-update
+	Path string `json:"p"`
+	Old  string `json:"o"`
+	New  string `json:"n"`
+}
+
+// JournalLatest returns the latest journal entry for each of paths.
+func (c *Client) JournalLatest(ctx context.Context, paths []string) (map[string]JournalEntry, error) {
+	full := make([]string, len(paths))
+	for i, p := range paths {
+		full[i] = c.full(p)
+	}
+	out := map[string]JournalEntry{}
+	err := c.journal(ctx, map[string]any{"paths": full}, func(e JournalEntry) { out[e.Path] = e })
+	return out, err
+}
+
+// Journal returns entries since a unix time under prefix, newest last.
+func (c *Client) Journal(ctx context.Context, since int64, prefix string, limit int) ([]JournalEntry, error) {
+	var out []JournalEntry
+	err := c.journal(ctx, map[string]any{"since": since, "prefix": c.full(prefix), "limit": limit},
+		func(e JournalEntry) { out = append(out, e) })
+	return out, err
+}
+
+func (c *Client) journal(ctx context.Context, params map[string]any, fn func(JournalEntry)) error {
+	r, err := c.call(ctx, "journal", params, false, nil)
+	if err != nil {
+		return err
+	}
+	defer r.body.Close()
+	sc := bufio.NewScanner(r.body)
+	sc.Buffer(make([]byte, 64<<10), 16<<20)
+	for sc.Scan() {
+		var e JournalEntry
+		if json.Unmarshal(sc.Bytes(), &e) != nil {
+			continue
+		}
+		if p, ok := c.rel(e.Path); ok {
+			e.Path = p
+			fn(e)
+		}
+	}
+	return sc.Err()
+}
+
+// Lock is an advisory lock.
+type Lock struct {
+	User    string `json:"u"`
+	Time    int64  `json:"t"`
+	Message string `json:"m"`
+}
+
+// Locks returns all locks within Root and the helper's name for the caller.
+func (c *Client) Locks(ctx context.Context) (map[string]Lock, string, error) {
+	var out struct {
+		Locks map[string]Lock `json:"locks"`
+		User  string          `json:"user"`
+	}
+	if err := c.simple(ctx, "locks", map[string]any{}, &out); err != nil {
+		return nil, "", err
+	}
+	locks := map[string]Lock{}
+	for p, l := range out.Locks {
+		if rp, ok := c.rel(p); ok {
+			locks[rp] = l
+		}
+	}
+	return locks, out.User, nil
+}
+
+// SetLocks locks (or unlocks) paths.
+func (c *Client) SetLocks(ctx context.Context, paths []string, unlock, force bool, message string) ([]Result, error) {
+	full := make([]string, len(paths))
+	for i, p := range paths {
+		full[i] = c.full(p)
+	}
+	var raw json.RawMessage
+	err := c.simple(ctx, "lock", map[string]any{"paths": full, "unlock": unlock, "force": force, "message": message}, &raw)
+	if err != nil {
+		return nil, err
+	}
+	return c.results(raw)
+}
+
+// Keys describes the helper's keys.
+type Keys struct {
+	Builtin []string `json:"builtin"` // in the helper file
+	Added   []string `json:"added"`   // added with KeyAdd (data dir)
+	User    string   `json:"user"`    // key id of this client
+}
+
+// Key manages keys: action is list, add or remove.
+func (c *Client) Key(ctx context.Context, action, id, secret string, replace bool) (*Keys, error) {
+	var k Keys
+	err := c.simple(ctx, "key", map[string]any{"action": action, "id": id, "secret": secret, "replace": replace}, &k)
+	return &k, err
+}
+
+// SelfStage uploads a new helper next to the current one and returns its
+// file name. Test it via WithURL(StagedURL(name)) before committing.
+func (c *Client) SelfStage(ctx context.Context, src []byte) (string, error) {
+	sum := sha1.Sum(src)
+	r, err := c.call(ctx, "self_update", map[string]any{"action": "stage", "sha1": hex.EncodeToString(sum[:])}, false,
+		func(w io.Writer) error { _, err := w.Write(src); return err })
+	if err != nil {
+		return "", err
+	}
+	defer r.body.Close()
+	io.Copy(io.Discard, r.body)
+	var out struct {
+		Name string `json:"name"`
+	}
+	err = json.Unmarshal(r.header, &out)
+	return out.Name, err
+}
+
+// SelfCommit replaces the helper with a staged one; SelfAbort removes it.
+func (c *Client) SelfCommit(ctx context.Context, name string) error {
+	return c.simple(ctx, "self_update", map[string]any{"action": "commit", "name": name}, nil)
+}
+
+func (c *Client) SelfAbort(ctx context.Context, name string) error {
+	return c.simple(ctx, "self_update", map[string]any{"action": "abort", "name": name}, nil)
+}
+
+// StagedURL is the URL of a staged helper file.
+func (c *Client) StagedURL(name string) string {
+	i := strings.LastIndex(c.URL, "/")
+	q := ""
+	if j := strings.IndexAny(c.URL, "?#"); j >= 0 {
+		q = c.URL[j:]
+	}
+	return c.URL[:i+1] + name + q
+}
+
+// With returns a copy of the client with another URL and/or secret.
+func (c *Client) With(url string, keyID string, secret []byte) *Client {
+	cp := *c
+	if url != "" {
+		cp.URL = url
+	}
+	if keyID != "" {
+		cp.KeyID = keyID
+	}
+	if secret != nil {
+		cp.Secret = secret
+	}
+	return &cp
+}

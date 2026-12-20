@@ -5,12 +5,16 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 
+	"syncgophant/internal/ftpx"
 	"syncgophant/internal/helper"
 	"syncgophant/internal/ignore"
 	"syncgophant/internal/plan"
@@ -27,7 +31,7 @@ func (o *initOpts) flags(cmd *cobra.Command) {
 	f := cmd.Flags()
 	f.StringVar(&o.url, "url", "", "URL of the helper, e.g. https://example.com/sgp.php")
 	f.StringVar(&o.root, "root", "", "remote subtree of this working copy, relative to the helper's jail")
-	f.StringVar(&o.keyID, "key-id", "k1", "key id")
+	f.StringVar(&o.keyID, "key-id", defaultKeyID(), "key id; also your name in the server journal and locks")
 	f.StringVar(&o.secretFile, "secret-file", "", "use an existing secret (base64) instead of generating one; $SGP_SECRET works too")
 	f.StringVar(&o.helperRoot, "helper-root", "", "absolute jail path on the server (default: the helper's directory)")
 	f.BoolVar(&o.allowHTTP, "allow-http", false, "let the helper accept plain HTTP (testing only)")
@@ -98,14 +102,7 @@ func renderHelper(p *project.Project) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	c := p.Config
-	return helper.Render(helper.Options{
-		Keys:      map[string]string{c.Remote.KeyID: sec},
-		Root:      c.Helper.Root,
-		DataDir:   c.Helper.DataDir,
-		AllowHTTP: c.Helper.AllowHTTP,
-		AllowIPs:  c.Helper.AllowIPs,
-	})
+	return syncer.RenderHelper(p, sec)
 }
 
 func newInitCmd() *cobra.Command {
@@ -272,6 +269,109 @@ func newHelperCmd() *cobra.Command {
 		},
 	}
 	render.Flags().StringVarP(&out, "output", "o", "", "output file, - for stdout (default .sgp/sgp.php)")
-	cmd.AddCommand(render)
+	update := &cobra.Command{
+		Use:   "update",
+		Short: "Replace the server's helper with this sgp's version (staged, self-tested, old one kept as .bak)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			s, err := openSyncer()
+			if err != nil {
+				return err
+			}
+			if err := s.UpdateHelper(cmd.Context()); err != nil {
+				return err
+			}
+			fmt.Printf("helper updated to %s\n", helper.Version)
+			return nil
+		},
+	}
+	rotate := &cobra.Command{
+		Use:   "rotate-key",
+		Short: "Replace your secret on the server and locally",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			s, err := openSyncer()
+			if err != nil {
+				return err
+			}
+			if err := s.RotateKey(cmd.Context()); err != nil {
+				return err
+			}
+			fmt.Println("key rotated; .sgp/secret and .sgp/sgp.php contain the new secret")
+			return nil
+		},
+	}
+	install := &cobra.Command{
+		Use:   "install",
+		Short: "Upload the helper via FTP (first install or repair); needs the ftp section in the config",
+		Long: `Upload the rendered helper via FTP and check that it answers.
+
+This is for the first install and for repairs when the helper is missing or
+broken. For upgrades of a working helper, use sgp helper update.
+
+The password comes from $SGP_FTP_PASSWORD or is asked for.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			p, err := loadProject()
+			if err != nil {
+				return err
+			}
+			if p.Config.FTP == nil || p.Config.FTP.Host == "" {
+				return fmt.Errorf("no ftp section in %s; upload %s by hand instead", p.ConfigPath(), p.Path("sgp.php"))
+			}
+			src, err := renderHelper(p)
+			if err != nil {
+				return err
+			}
+			pw, err := ftpPassword(p.Config.FTP.User, p.Config.FTP.Host)
+			if err != nil {
+				return err
+			}
+			name := helperFileName(p.Config.Remote.URL)
+			if err := ftpx.Upload(cmd.Context(), *p.Config.FTP, pw, name, []byte(src)); err != nil {
+				return err
+			}
+			fmt.Printf("uploaded %s via FTP\n", name)
+			s, err := syncer.Open(p)
+			if err != nil {
+				return err
+			}
+			info, err := s.FreshInfo(cmd.Context())
+			if err != nil {
+				return fmt.Errorf("uploaded, but the helper does not answer at %s: %w", p.Config.Remote.URL, err)
+			}
+			fmt.Printf("helper %s answers (PHP %s)\n", info.HelperVersion, info.PHPVersion)
+			return nil
+		},
+	}
+	cmd.AddCommand(render, update, rotate, install)
 	return cmd
+}
+
+// helperFileName is the file name part of the helper URL.
+func helperFileName(u string) string {
+	if pu, err := url.Parse(u); err == nil && pu.Path != "" && !strings.HasSuffix(pu.Path, "/") {
+		return path.Base(pu.Path)
+	}
+	return "sgp.php"
+}
+
+func ftpPassword(user, host string) (string, error) {
+	if pw := os.Getenv("SGP_FTP_PASSWORD"); pw != "" {
+		return pw, nil
+	}
+	if !isTerminal(os.Stdin) {
+		return "", fmt.Errorf("set $SGP_FTP_PASSWORD")
+	}
+	fmt.Fprintf(os.Stderr, "FTP password for %s@%s: ", user, host)
+	b, err := term.ReadPassword(int(os.Stdin.Fd()))
+	fmt.Fprintln(os.Stderr)
+	return string(b), err
+}
+
+func defaultKeyID() string {
+	if u := os.Getenv("USER"); u != "" {
+		return u
+	}
+	return "k1"
 }

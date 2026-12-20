@@ -24,6 +24,7 @@ type Options struct {
 	Strategy     Strategy       // conflict handling
 	ForceMarkers bool           // push files containing conflict markers
 	NoLint       bool           // skip the PHP syntax check
+	IgnoreLocks  bool           // upload even if others hold a lock
 }
 
 // Report collects the outcome of an execution.
@@ -54,6 +55,20 @@ func (r *Report) problem(format string, args ...any) {
 	r.mu.Lock()
 	r.Problems = append(r.Problems, fmt.Sprintf(format, args...))
 	r.mu.Unlock()
+}
+
+// unresolved takes back a conflict counted as resolved whose resulting
+// action could not run.
+func (r *Report) unresolved(path string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i, e := range r.Entries {
+		if e.Kind == plan.Conflict && e.Path == path {
+			r.Entries = append(r.Entries[:i], r.Entries[i+1:]...)
+			r.Done[plan.Conflict]--
+			return
+		}
+	}
 }
 
 func (r *Report) note(format string, args ...any) {
@@ -105,6 +120,9 @@ func (s *Syncer) Execute(ctx context.Context, pl *plan.Plan, opts Options) (*Rep
 		s.removeBase(a.Path)
 		rep.ok(plan.Forget, a.Path)
 	}
+
+	byKind[plan.Push] = s.enforceLocks(ctx, byKind[plan.Push], rep)
+	approved[plan.DeleteRemote] = s.enforceLocks(ctx, approved[plan.DeleteRemote], rep)
 
 	s.mkdirLocal(byKind[plan.MkdirLocal], rep)
 	s.mkdirRemote(ctx, byKind[plan.MkdirRemote], rep)

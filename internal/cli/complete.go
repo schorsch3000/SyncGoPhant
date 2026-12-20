@@ -39,6 +39,7 @@ func loadCompletion(cmd *cobra.Command) *compContext {
 		return nil
 	}
 	s.Out, s.Err = io.Discard, io.Discard
+	s.Annotate = false
 	timeout := defaultCompletionTimeout
 	if v := p.Config.Completion.Timeout; v != "" {
 		if d, err := time.ParseDuration(v); err == nil {
@@ -277,7 +278,7 @@ func setupCompletion(root *cobra.Command) {
 			c.ValidArgsFunction = changedCompletion(isConflict)
 		case "diff":
 			c.ValidArgsFunction = changedCompletion(isChange)
-		case "status", "sync", "ignored", "rules", "history", "watch":
+		case "status", "sync", "ignored", "rules", "history", "watch", "plan", "lock", "unlock", "log":
 			c.ValidArgsFunction = treeCompletion
 		case "check-ignore":
 			c.ValidArgsFunction = func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {

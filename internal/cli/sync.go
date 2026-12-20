@@ -75,6 +75,9 @@ func newSyncCmd(name string) *cobra.Command {
 	cmd.Flags().BoolVarP(&opts.DryRun, "dry-run", "n", false, "only show what would be done")
 	cmd.Flags().BoolVarP(&opts.Yes, "yes", "y", false, "confirm all deletes")
 	addStrategyFlags(cmd, &opts, dir != plan.Up)
+	if dir != plan.Down {
+		cmd.Flags().BoolVar(&opts.IgnoreLocks, "ignore-locks", false, "upload even if another user holds a lock")
+	}
 	return cmd
 }
 
@@ -394,3 +397,83 @@ func newCheckIgnoreCmd() *cobra.Command {
 }
 
 func hashFile(p string) (string, error) { return scan.HashFile(p) }
+
+func newPlanCmd() *cobra.Command {
+	var out string
+	cmd := &cobra.Command{
+		Use:   "plan [paths...]",
+		Short: "Show and save what sync would do, to execute it later with sgp apply",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			s, scope, err := prepare(args)
+			if err != nil {
+				return err
+			}
+			an, err := s.Analyze(cmd.Context(), scope)
+			if err != nil {
+				return err
+			}
+			syncer.PrintPlan(s.Out, an.Plan, s.Verbose)
+			if out == "" {
+				out = s.P.Path("plan.json")
+			}
+			if err := s.SavePlan(an.Plan, out); err != nil {
+				return err
+			}
+			fmt.Fprintf(s.Err, "plan saved to %s; run sgp apply to execute exactly this\n", out)
+			return nil
+		},
+	}
+	cmd.Flags().StringVarP(&out, "output", "o", "", "plan file (default .sgp/plan.json)")
+	return cmd
+}
+
+func newApplyCmd() *cobra.Command {
+	var opts syncer.Options
+	cmd := &cobra.Command{
+		Use:   "apply [plan-file]",
+		Short: "Execute a saved plan; actions whose files changed since are skipped",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			s, err := openSyncer()
+			if err != nil {
+				return err
+			}
+			file := s.P.Path("plan.json")
+			if len(args) == 1 {
+				file = args[0]
+			}
+			sp, err := s.LoadPlan(file)
+			if err != nil {
+				return err
+			}
+			if len(sp.Actions) == 0 {
+				fmt.Fprintln(s.Out, "plan is empty")
+				return nil
+			}
+			an, err := s.Analyze(cmd.Context(), sp.Scope())
+			if err != nil {
+				return err
+			}
+			pl, stale := sp.Match(an.Plan)
+			opts.Direction = plan.Both
+			opts.Strategy = strategy(cmd)
+			rep, err := s.Execute(cmd.Context(), pl, opts)
+			if err != nil {
+				return err
+			}
+			for _, a := range stale {
+				fmt.Fprintf(s.Err, "! skipped %s %s: changed since the plan was made\n", a.Kind, a.Path)
+			}
+			syncer.PrintReport(s, rep)
+			if rep.Failed() || len(stale) > 0 {
+				return errSilent
+			}
+			os.Remove(file)
+			return nil
+		},
+	}
+	cmd.Flags().BoolVarP(&opts.Yes, "yes", "y", false, "confirm all deletes")
+	cmd.Flags().BoolVar(&opts.IgnoreLocks, "ignore-locks", false, "upload even if another user holds a lock")
+	addStrategyFlags(cmd, &opts, true)
+	return cmd
+}

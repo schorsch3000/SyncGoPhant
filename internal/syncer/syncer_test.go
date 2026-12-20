@@ -30,7 +30,7 @@ func setup(t *testing.T, extraConfig string) *env {
 	srv := remotetest.Start(t)
 	local := t.TempDir()
 	os.MkdirAll(filepath.Join(local, ".sgp"), 0o755)
-	cfg := "remote:\n  url: " + srv.URL + "\n  root: site\nhelper:\n  data_dir: x\n" + extraConfig
+	cfg := "remote:\n  url: " + srv.URL + "\n  root: site\n  key_id: k1\nhelper:\n  data_dir: .sgp-data-test\n  allow_http: true\n" + extraConfig
 	os.WriteFile(filepath.Join(local, ".sgp", "config.yaml"), []byte(cfg), 0o644)
 	os.WriteFile(filepath.Join(local, ".sgp", "secret"), []byte(base64.StdEncoding.EncodeToString(srv.Secret)), 0o600)
 	e := &env{t: t, srv: srv, local: local, remote: filepath.Join(srv.Root, "site")}
