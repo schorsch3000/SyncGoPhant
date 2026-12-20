@@ -110,22 +110,26 @@ func TestHelperRefusesUnversionedClient(t *testing.T) {
 	}
 }
 
-// A released helper that predates versioned updates is still replaced, in
-// the old update protocol.
+// Released helpers are still replaced, in the update protocol they speak.
+// Add the helper of every release here.
 func TestUpdateFromReleasedHelper(t *testing.T) {
-	e := setup(t, "")
-	old, err := os.ReadFile("testdata/sgp-0.3.0.php")
-	if err != nil {
-		t.Fatal(err)
-	}
-	e.setHelper(string(old))
-	if err := analyzeErr(e); err == nil || !strings.Contains(err.Error(), "helper 0.3.0") {
-		t.Fatalf("0.3.0 helper not refused: %v", err)
-	}
-	if err := e.syncer().UpdateHelper(context.Background(), false); err != nil {
-		t.Fatalf("update from 0.3.0: %v", err)
-	}
-	if err := analyzeErr(e); err != nil {
-		t.Fatalf("after update: %v", err)
+	for _, v := range []string{"0.3.0", "0.4.0"} {
+		t.Run(v, func(t *testing.T) {
+			e := setup(t, "")
+			old, err := os.ReadFile("testdata/sgp-" + v + ".php")
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.setHelper(string(old))
+			if err := analyzeErr(e); err == nil || !strings.Contains(err.Error(), "helper "+v) {
+				t.Fatalf("%s helper not refused: %v", v, err)
+			}
+			if err := e.syncer().UpdateHelper(context.Background(), false); err != nil {
+				t.Fatalf("update from %s: %v", v, err)
+			}
+			if err := analyzeErr(e); err != nil {
+				t.Fatalf("after update: %v", err)
+			}
+		})
 	}
 }

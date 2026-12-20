@@ -1,105 +1,138 @@
 # SyncGoPhant (`sgp`)
 
-Keep a local working copy of (a part of) a webspace in sync, when the
-webspace only offers FTP and PHP. Several people can work on the same
-webspace: `sgp` detects changes on both sides since the last sync and
-never overwrites someone else's change unknowingly.
+SyncGoPhant keeps a local working copy in sync with a PHP webspace. You need
+nothing on the server except PHP: a single helper file, `sgp.php`, does the
+listing, hashing and file transfer over HTTPS. `sgp` sees changes on both
+sides since the last sync, transfers them in large batches, and never
+overwrites a remote change without telling you. When a file changed on both
+sides, you choose mine, theirs or a 3-way merge. Several people can work on
+the same webspace, each with their own key. Linux only.
 
-- `sgp` — Go CLI on your machine (Linux)
-- `sgp.php` — a small PHP helper (PHP 7.4+) on the webspace; all traffic is
-  encrypted and authenticated on top of HTTPS
+## Features
 
-See [DESIGN.md](DESIGN.md) for the full design.
+- Fast `status`, `pull`, `push` and `sync`. The server caches file hashes and
+  files travel in compressed, parallel batches. Large files are sent in
+  resumable chunks.
+- Three-way change detection. Every upload checks the remote file right
+  before it is replaced.
+- Conflict handling: mine, theirs, 3-way merge, or your own merge tool.
+- `--dry-run` for every command that changes files, and deletes always need
+  confirmation.
+- `.sgpignore` files in gitignore syntax, plus modes per path (`pull-only`,
+  `push-only`, `ignore`).
+- PHP syntax check before upload, done by the server's own PHP.
+- Watch mode: saved files are uploaded right away and remote changes are
+  pulled.
+- Safety copies: a local history and a server trash, with `restore`.
+- Multiple users: separate keys, a journal of who changed what, advisory
+  locks.
+- Symlinks are synced as links and never followed. Empty directories are
+  synced too.
+- Shell completion for bash, zsh and fish that knows what changed.
+- All traffic is encrypted and authenticated, on top of HTTPS.
 
 ## Install
 
+### Release archive
+
+Download the archive for your architecture from the
+[releases page](https://github.com/schorsch3000/SyncGoPhant/releases):
+`sgp_<version>_linux_amd64.tar.gz` or `sgp_<version>_linux_arm64.tar.gz`.
+
 ```sh
-go build -o ~/bin/sgp ./cmd/sgp
-sgp completion zsh > "${fpath[1]}/_sgp"     # or: sgp completion bash > /etc/bash_completion.d/sgp
+sha256sum -c --ignore-missing SHA256SUMS
+tar xzf sgp_<version>_linux_amd64.tar.gz
+install -m 755 sgp ~/.local/bin/sgp
+ln -sf sgp ~/.local/bin/syncgophant   # optional second name
 ```
 
-## Get started
+Each archive contains `sgp`, a `syncgophant` symlink, shell completions in
+`completions/` (bash, zsh, fish), `README.md`, `LICENSE` and `doc/`.
+
+### With Go
 
 ```sh
+go install github.com/schorsch3000/SyncGoPhant/cmd/sgp@latest
+```
+
+### Shell completion
+
+You can use the files from `completions/` in the archive, or generate them:
+
+```sh
+# bash
+sgp completion bash > ~/.local/share/bash-completion/completions/sgp
+# zsh (any directory in $fpath)
+sgp completion zsh > "${fpath[1]}/_sgp"
+# fish
+sgp completion fish > ~/.config/fish/completions/sgp.fish
+```
+
+If you call the program as `syncgophant`, generate the scripts with
+`syncgophant completion ...` so they register under that name.
+
+### Versions
+
+`sgp` and the helper on the server must have exactly the same version.
+`sgp version` shows your version, and `sgp info` shows both. After you
+upgrade `sgp`, run `sgp helper update` once. Colleagues working on the same
+webspace then need the same `sgp` version. See
+[doc/server.md](doc/server.md).
+
+## Quick start
+
+```sh
+# 1. Create a working copy. --root is the part of the webspace to sync,
+#    relative to the helper's directory.
 sgp init ~/work/shop --url https://example.com/sgp.php --root shop/app
-# upload ~/work/shop/.sgp/sgp.php so it answers at that URL
-# (or add an ftp: section to .sgp/config.yaml and run: sgp helper install)
+
+# 2. Upload ~/work/shop/.sgp/sgp.php so that it answers at that URL
+#    (FTP client, the hoster's file manager, ...). It contains your secret.
+#    With an ftp: section in .sgp/config.yaml, sgp can upload it for you:
+#    sgp helper install
+
+# 3. Check the connection and the server's limits.
 cd ~/work/shop
-sgp info        # check the connection and the server's limits
-sgp probe       # optional: check firewall/proxy behavior
-sgp pull        # fetch everything
+sgp info
+
+# 4. Fetch everything.
+sgp pull
 ```
 
-`--root` is the part of the webspace this working copy covers, relative to the
-helper's directory.
-
-sgp and the helper on the server must have the same version; everything except
-`sgp helper update` refuses to run otherwise and says which side to update.
-After upgrading sgp, run `sgp helper update` once (it can replace any older
-helper). Colleagues then need the same sgp version.
+If someone else already deployed the helper and gave you a key, use
+`sgp clone` instead (see [doc/server.md](doc/server.md)).
 
 ## Daily use
 
 ```sh
-sgp status [paths]        # what changed locally / remotely since the last sync
-sgp diff [paths]          # local vs remote (--base: local vs last sync)
-sgp pull | push | sync    # -n/--dry-run, -y to confirm deletes; shows rate and ETA
-sgp watch                 # upload saves immediately, pull remote changes
-sgp resolve [paths]       # conflicts: mine / theirs / 3-way merge
-sgp history [path]        # saved versions (local history and server trash)
-sgp restore <path> <id>
+sgp status                # what changed locally and remotely since the last sync
+sgp diff src/             # local vs remote; --base: local vs last sync (offline)
+sgp pull                  # download remote changes
+sgp push                  # upload local changes
+sgp sync -n               # both directions; -n shows the plan without doing it
+sgp watch                 # upload saves immediately, pull remote changes periodically
+sgp resolve               # handle conflicts: mine / theirs / 3-way merge
+sgp history index.php     # saved versions (local history and server trash)
+sgp restore index.php L20261220-143000
+sgp ignore var/cache/     # stop syncing a path
+sgp unignore var/cache/   # sync it again
 ```
 
-Conflicts are prompted interactively (`[m]ine [t]heirs [3]-way merge [d]iff …`)
-or decided with `--mine`, `--theirs`, `--merge`. PHP files are syntax-checked
-by the server's PHP before they replace anything.
+Path arguments narrow a command to part of the tree and are relative to the
+current directory. Deletes are confirmed one by one (`[y]es [n]o [a]ll
+[q]uit`), or all at once with `-y`.
 
-Symlinks are synced as symlinks (the target text, never what they point to)
-and never followed. Prefer relative targets: absolute ones usually differ
-between the server and your machine.
+## Documentation
 
-## Ignore rules and modes
+- [doc/usage.md](doc/usage.md): the user guide for daily work, covering
+  status, sync, conflicts, ignore rules, modes, watch mode, history and
+  completion.
+- [doc/configuration.md](doc/configuration.md): `.sgp/config.yaml`, include
+  lists, mode rules, lint, merge tool and watch settings.
+- [doc/server.md](doc/server.md): the helper, how to install and update it,
+  keys, multiple users, FTP and security.
+- [doc/development.md](doc/development.md): building, testing and releasing.
 
-`.sgpignore` files (gitignore syntax, nested files supported) exclude paths.
-`sgp ignored` lists what is ignored, `sgp check-ignore <path>` explains why.
-`sgp ignore <paths>` adds exact rules for paths (absolute or relative to the
-current directory) to the root `.sgpignore` (`--here`: the one in the current
-directory, `--ignorefile <dir>`: the one in that directory); `sgp unignore <paths>` removes
-exact rules for them from the root or nested `.sgpignore` files, but refuses
-paths ignored by wildcard or other hand-written rules.
+## License
 
-Per-path modes in `.sgp/config.yaml`:
-
-```yaml
-rules:
-  - path: public/uploads/
-    mode: pull-only     # sync | pull-only | push-only | ignore
-  - path: var/log/
-    mode: pull-only
-    watch: false        # not polled by sgp watch
-```
-
-## Working with others
-
-```sh
-sgp key add anna            # prints a secret for anna
-# anna: SGP_SECRET=<secret> sgp clone https://example.com/sgp.php ~/shop --root shop/app --key-id anna
-sgp log --since 1d          # who changed what
-sgp lock templates/ -m "redesign"   # others' pushes there are held
-sgp locks / sgp unlock templates/
-```
-
-## Maintenance
-
-```sh
-sgp helper update      # upgrade the server helper (staged, self-tested, old one kept)
-sgp helper rotate-key  # new secret
-sgp plan / sgp apply   # review a sync, then execute exactly that
-```
-
-## Development
-
-```sh
-go test ./...          # integration tests run the real helper with `php -S`
-SGP_TEST_FTP_PYTHON=/path/to/python-with-pyftpdlib go test ./internal/ftpx/
-```
+MIT, see [LICENSE](LICENSE).
