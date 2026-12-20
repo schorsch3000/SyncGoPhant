@@ -11,10 +11,10 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"syncgophant/internal/plan"
-	"syncgophant/internal/project"
-	"syncgophant/internal/remote"
-	"syncgophant/internal/syncer"
+	"github.com/schorsch3000/SyncGoPhant/internal/plan"
+	"github.com/schorsch3000/SyncGoPhant/internal/project"
+	"github.com/schorsch3000/SyncGoPhant/internal/remote"
+	"github.com/schorsch3000/SyncGoPhant/internal/syncer"
 )
 
 func newResolveCmd() *cobra.Command {

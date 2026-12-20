@@ -14,8 +14,8 @@ import (
 	"strings"
 	"testing"
 
-	"syncgophant/internal/remote"
-	"syncgophant/internal/remote/remotetest"
+	"github.com/schorsch3000/SyncGoPhant/internal/remote"
+	"github.com/schorsch3000/SyncGoPhant/internal/remote/remotetest"
 )
 
 func sha(b []byte) string {

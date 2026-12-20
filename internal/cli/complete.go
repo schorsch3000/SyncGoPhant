@@ -13,9 +13,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"syncgophant/internal/plan"
-	"syncgophant/internal/project"
-	"syncgophant/internal/syncer"
+	"github.com/schorsch3000/SyncGoPhant/internal/plan"
+	"github.com/schorsch3000/SyncGoPhant/internal/project"
+	"github.com/schorsch3000/SyncGoPhant/internal/syncer"
 )
 
 // Completion never blocks long: the remote side gets a short network

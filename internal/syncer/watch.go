@@ -14,7 +14,7 @@ import (
 
 	"github.com/fsnotify/fsnotify"
 
-	"syncgophant/internal/plan"
+	"github.com/schorsch3000/SyncGoPhant/internal/plan"
 )
 
 // WatchOptions configure watch mode.

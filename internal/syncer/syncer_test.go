@@ -12,10 +12,10 @@ import (
 	"strings"
 	"testing"
 
-	"syncgophant/internal/plan"
-	"syncgophant/internal/project"
-	"syncgophant/internal/remote/remotetest"
-	"syncgophant/internal/syncer"
+	"github.com/schorsch3000/SyncGoPhant/internal/plan"
+	"github.com/schorsch3000/SyncGoPhant/internal/project"
+	"github.com/schorsch3000/SyncGoPhant/internal/remote/remotetest"
+	"github.com/schorsch3000/SyncGoPhant/internal/syncer"
 )
 
 type env struct {

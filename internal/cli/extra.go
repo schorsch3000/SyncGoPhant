@@ -5,7 +5,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"syncgophant/internal/ignore"
+	"github.com/schorsch3000/SyncGoPhant/internal/ignore"
 )
 
 func newProbeCmd() *cobra.Command {

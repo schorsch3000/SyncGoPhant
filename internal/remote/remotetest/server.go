@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"syncgophant/internal/helper"
-	"syncgophant/internal/remote"
+	"github.com/schorsch3000/SyncGoPhant/internal/helper"
+	"github.com/schorsch3000/SyncGoPhant/internal/remote"
 )
 
 // Server is a running helper.

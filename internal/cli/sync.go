@@ -11,11 +11,11 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"syncgophant/internal/ignore"
-	"syncgophant/internal/plan"
-	"syncgophant/internal/remote"
-	"syncgophant/internal/scan"
-	"syncgophant/internal/syncer"
+	"github.com/schorsch3000/SyncGoPhant/internal/ignore"
+	"github.com/schorsch3000/SyncGoPhant/internal/plan"
+	"github.com/schorsch3000/SyncGoPhant/internal/remote"
+	"github.com/schorsch3000/SyncGoPhant/internal/scan"
+	"github.com/schorsch3000/SyncGoPhant/internal/syncer"
 )
 
 func newStatusCmd() *cobra.Command {

@@ -4,7 +4,7 @@ package main
 import (
 	"os"
 
-	"syncgophant/internal/cli"
+	"github.com/schorsch3000/SyncGoPhant/internal/cli"
 )
 
 func main() {

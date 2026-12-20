@@ -13,8 +13,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"syncgophant/internal/ignore"
-	"syncgophant/internal/project"
+	"github.com/schorsch3000/SyncGoPhant/internal/ignore"
+	"github.com/schorsch3000/SyncGoPhant/internal/project"
 )
 
 // ignoreTarget resolves a path argument (absolute or relative to the

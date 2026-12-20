@@ -1,8 +1,8 @@
 package syncer
 
 import (
-	"syncgophant/internal/ignore"
-	"syncgophant/internal/plan"
+	"github.com/schorsch3000/SyncGoPhant/internal/ignore"
+	"github.com/schorsch3000/SyncGoPhant/internal/plan"
 )
 
 // applyModes adapts the plan to pull-only and push-only rules: changes in

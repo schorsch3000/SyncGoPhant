@@ -8,9 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"syncgophant/internal/plan"
-	"syncgophant/internal/remote"
-	"syncgophant/internal/state"
+	"github.com/schorsch3000/SyncGoPhant/internal/plan"
+	"github.com/schorsch3000/SyncGoPhant/internal/remote"
+	"github.com/schorsch3000/SyncGoPhant/internal/state"
 )
 
 // Symlinks are synced as links: only the target text is compared and

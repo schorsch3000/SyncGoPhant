@@ -8,8 +8,8 @@ import (
 	"os/exec"
 	"strings"
 
-	"syncgophant/internal/plan"
-	"syncgophant/internal/project"
+	"github.com/schorsch3000/SyncGoPhant/internal/plan"
+	"github.com/schorsch3000/SyncGoPhant/internal/project"
 )
 
 const (

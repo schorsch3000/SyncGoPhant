@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"syncgophant/internal/plan"
+	"github.com/schorsch3000/SyncGoPhant/internal/plan"
 )
 
 type syncBuffer struct {

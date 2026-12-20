@@ -10,10 +10,10 @@ import (
 	"sync"
 	"time"
 
-	"syncgophant/internal/plan"
-	"syncgophant/internal/remote"
-	"syncgophant/internal/scan"
-	"syncgophant/internal/state"
+	"github.com/schorsch3000/SyncGoPhant/internal/plan"
+	"github.com/schorsch3000/SyncGoPhant/internal/remote"
+	"github.com/schorsch3000/SyncGoPhant/internal/scan"
+	"github.com/schorsch3000/SyncGoPhant/internal/state"
 )
 
 // Options control execution.

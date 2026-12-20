@@ -9,7 +9,7 @@ import (
 	"sort"
 	"strings"
 
-	"syncgophant/internal/state"
+	"github.com/schorsch3000/SyncGoPhant/internal/state"
 )
 
 // Entry types.

@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"syncgophant/internal/plan"
-	"syncgophant/internal/remote"
-	"syncgophant/internal/syncer"
+	"github.com/schorsch3000/SyncGoPhant/internal/plan"
+	"github.com/schorsch3000/SyncGoPhant/internal/remote"
+	"github.com/schorsch3000/SyncGoPhant/internal/syncer"
 )
 
 func (e *env) runWith(dir plan.Direction, st syncer.Strategy, force bool) *syncer.Report {

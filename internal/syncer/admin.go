@@ -14,10 +14,10 @@ import (
 	"sync"
 	"time"
 
-	"syncgophant/internal/helper"
-	"syncgophant/internal/plan"
-	"syncgophant/internal/project"
-	"syncgophant/internal/remote"
+	"github.com/schorsch3000/SyncGoPhant/internal/helper"
+	"github.com/schorsch3000/SyncGoPhant/internal/plan"
+	"github.com/schorsch3000/SyncGoPhant/internal/project"
+	"github.com/schorsch3000/SyncGoPhant/internal/remote"
 )
 
 // RenderHelper renders the helper for this project with the given secret

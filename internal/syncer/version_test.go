@@ -9,10 +9,10 @@ import (
 	"strings"
 	"testing"
 
-	"syncgophant/internal/helper"
-	"syncgophant/internal/plan"
-	"syncgophant/internal/remote"
-	"syncgophant/internal/syncer"
+	"github.com/schorsch3000/SyncGoPhant/internal/helper"
+	"github.com/schorsch3000/SyncGoPhant/internal/plan"
+	"github.com/schorsch3000/SyncGoPhant/internal/remote"
+	"github.com/schorsch3000/SyncGoPhant/internal/syncer"
 )
 
 // setHelper replaces the server's helper with src rendered for the test key.

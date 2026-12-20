@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"syncgophant/internal/plan"
-	"syncgophant/internal/syncer"
+	"github.com/schorsch3000/SyncGoPhant/internal/plan"
+	"github.com/schorsch3000/SyncGoPhant/internal/syncer"
 )
 
 func link(t *testing.T, root, rel, target string) {

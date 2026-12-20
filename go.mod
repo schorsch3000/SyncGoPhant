@@ -1,4 +1,4 @@
-module syncgophant
+module github.com/schorsch3000/SyncGoPhant
 
 go 1.27.4
 

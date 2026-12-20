@@ -14,12 +14,9 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
-	"syncgophant/internal/project"
-	"syncgophant/internal/syncer"
+	"github.com/schorsch3000/SyncGoPhant/internal/project"
+	"github.com/schorsch3000/SyncGoPhant/internal/syncer"
 )
-
-// Version is set at build time.
-var Version = "dev"
 
 type globals struct {
 	dir     string
@@ -53,7 +50,7 @@ func newRoot() *cobra.Command {
 		Long: `SyncGoPhant (sgp) keeps a local working copy in sync with a webspace.
 It detects changes on both sides since the last sync and never overwrites a
 remote change unknowingly.`,
-		Version:       Version,
+		Version:       versionLine(),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRun: func(cmd *cobra.Command, args []string) {
@@ -74,6 +71,7 @@ remote change unknowingly.`,
 		newHelperCmd(), newProbeCmd(), newRulesCmd(), newRefreshCmd(),
 		newPlanCmd(), newApplyCmd(),
 		newKeyCmd(), newLogCmd(), newLockCmd(false), newLockCmd(true), newLocksCmd(),
+		newVersionCmd(),
 	)
 	setupCompletion(root)
 	return root

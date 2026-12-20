@@ -6,8 +6,8 @@ import (
 	"os"
 	"time"
 
-	"syncgophant/internal/plan"
-	"syncgophant/internal/project"
+	"github.com/schorsch3000/SyncGoPhant/internal/plan"
+	"github.com/schorsch3000/SyncGoPhant/internal/project"
 )
 
 // SavedPlan is a plan written by `sgp plan` and executed by `sgp apply`.

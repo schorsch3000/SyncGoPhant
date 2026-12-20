@@ -11,7 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"syncgophant/internal/remote"
+	"github.com/schorsch3000/SyncGoPhant/internal/remote"
 )
 
 func newKeyCmd() *cobra.Command {

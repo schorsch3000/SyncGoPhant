@@ -11,11 +11,11 @@ import (
 	"path/filepath"
 	"strings"
 
-	"syncgophant/internal/merge"
-	"syncgophant/internal/plan"
-	"syncgophant/internal/project"
-	"syncgophant/internal/scan"
-	"syncgophant/internal/state"
+	"github.com/schorsch3000/SyncGoPhant/internal/merge"
+	"github.com/schorsch3000/SyncGoPhant/internal/plan"
+	"github.com/schorsch3000/SyncGoPhant/internal/project"
+	"github.com/schorsch3000/SyncGoPhant/internal/scan"
+	"github.com/schorsch3000/SyncGoPhant/internal/state"
 )
 
 // Strategy decides how conflicts are handled.

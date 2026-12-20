@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"syncgophant/internal/project"
+	"github.com/schorsch3000/SyncGoPhant/internal/project"
 )
 
 // File is the last-synced state of one path.

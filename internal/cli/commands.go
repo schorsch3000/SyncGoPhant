@@ -14,12 +14,12 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
-	"syncgophant/internal/ftpx"
-	"syncgophant/internal/helper"
-	"syncgophant/internal/ignore"
-	"syncgophant/internal/plan"
-	"syncgophant/internal/project"
-	"syncgophant/internal/syncer"
+	"github.com/schorsch3000/SyncGoPhant/internal/ftpx"
+	"github.com/schorsch3000/SyncGoPhant/internal/helper"
+	"github.com/schorsch3000/SyncGoPhant/internal/ignore"
+	"github.com/schorsch3000/SyncGoPhant/internal/plan"
+	"github.com/schorsch3000/SyncGoPhant/internal/project"
+	"github.com/schorsch3000/SyncGoPhant/internal/syncer"
 )
 
 type initOpts struct {

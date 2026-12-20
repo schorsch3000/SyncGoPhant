@@ -3,7 +3,7 @@ package plan
 import (
 	"testing"
 
-	"syncgophant/internal/state"
+	"github.com/schorsch3000/SyncGoPhant/internal/state"
 )
 
 func f(h string) Entry { return Entry{Type: File, Hash: h} }

@@ -15,10 +15,10 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
-	"syncgophant/internal/ftpx"
-	"syncgophant/internal/helper"
-	"syncgophant/internal/ignore"
-	"syncgophant/internal/remote"
+	"github.com/schorsch3000/SyncGoPhant/internal/ftpx"
+	"github.com/schorsch3000/SyncGoPhant/internal/helper"
+	"github.com/schorsch3000/SyncGoPhant/internal/ignore"
+	"github.com/schorsch3000/SyncGoPhant/internal/remote"
 )
 
 // DirName is the name of the state directory that marks a working copy.

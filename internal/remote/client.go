@@ -23,7 +23,7 @@ import (
 	"strings"
 	"time"
 
-	"syncgophant/internal/envelope"
+	"github.com/schorsch3000/SyncGoPhant/internal/envelope"
 )
 
 // Expect values for compare-and-swap writes.
@@ -74,13 +74,13 @@ type Info struct {
 	Protocol      int    `json:"protocol"`
 	// UpdateProtocols are the self_update versions the helper accepts;
 	// empty for helpers before 0.4.0, which speak 1.
-	UpdateProtocols []int `json:"update_protocols"`
-	PHPVersion    string `json:"php_version"`
-	OS            string `json:"os"`
-	Server        string `json:"server"`
-	Time          int64  `json:"time"`
-	Root          string `json:"root"`
-	Limits        struct {
+	UpdateProtocols []int  `json:"update_protocols"`
+	PHPVersion      string `json:"php_version"`
+	OS              string `json:"os"`
+	Server          string `json:"server"`
+	Time            int64  `json:"time"`
+	Root            string `json:"root"`
+	Limits          struct {
 		PostMaxSize       int64 `json:"post_max_size"`
 		UploadMaxFilesize int64 `json:"upload_max_filesize"`
 		MemoryLimit       int64 `json:"memory_limit"`

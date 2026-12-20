@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"syncgophant/internal/project"
-	"syncgophant/internal/remote/remotetest"
+	"github.com/schorsch3000/SyncGoPhant/internal/project"
+	"github.com/schorsch3000/SyncGoPhant/internal/remote/remotetest"
 )
 
 func TestBrokenHelperUpdateIsRolledBack(t *testing.T) {
