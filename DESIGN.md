@@ -469,11 +469,21 @@ Hashing 21k files on every status is the expensive part, not the transfer of the
 `sgp helper update` (op `self_update`):
 
 1. **stage**: the new helper is written next to the current one as `sgp.new-<random>.php` (a reserved name: never listed or written by file ops; stale ones are removed after an hour).
-2. The client calls `info` on the staged file's URL and checks the version.
+2. The client calls `info` on the staged file's URL and checks the version (see Versions below).
 3. **commit** (on the old helper): copy `sgp.php` → `sgp.php.bak` (not executable as PHP), rename the staged file to `sgp.php`, invalidate the opcache.
 4. The client calls `info` on the normal URL again.
 
 If the self-test fails, the staged file is removed (**abort**) and the old helper stays active. Important because without FTP a broken helper could not be repaired by the tool.
+
+### Versions
+
+`sgp` and the helper are released together and must match exactly. Every request carries the client version (`v` in the request header).
+
+- **Helper side.** All ops except `info` and `self_update` are refused with code `version` unless `v` equals `SGP_VERSION`. The message says which side to update: an older (or unversioned, before 0.4.0) sgp is told to update sgp, a newer one to run `sgp helper update`. This also stops colleagues with an outdated sgp.
+- **Client side.** Before any op except `info` and `self_update`, the client compares the helper version from `info` (cached for 10 minutes; a mismatch is confirmed with a fresh `info`) and refuses with the same advice. This covers helpers before 0.4.0, which don't check. `sgp info` prints the versions and then fails on a mismatch.
+- **`info` never changes.** It is the one op every sgp and every helper understand, so versions can always be compared.
+- **Update protocol.** `self_update` has its own version, independent of the helper version: the helper lists the ones it accepts in `info.update_protocols` (helpers before 0.4.0 don't report it and speak 1). sgp keeps every update protocol it ever spoke (`helper.UpdateProtocols`) and uses the newest one both sides know, so any older helper can be replaced. If there is none in common, sgp says so and points to `sgp helper install` (FTP) or a manual upload.
+- **No silent downgrade.** `sgp helper update` refuses to replace a newer helper (client check, plus the helper refuses to stage from an older or unversioned sgp); `--downgrade` overrides both.
 
 `sgp helper rotate-key` replaces the client's secret. For the key in the helper file, the new secret is written to `.sgp/secret.new` first, the helper re-rendered with it and installed as above (the staged helper is tested with the new secret), and only then `.sgp/secret` replaced. For keys added with `sgp key add`, the key in the data dir is replaced the same way.
 

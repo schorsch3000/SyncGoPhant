@@ -26,7 +26,7 @@ func TestBrokenHelperUpdateIsRolledBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, _ := os.ReadFile(filepath.Join(srv.Root, "sgp.php"))
-	err = s.installHelper(context.Background(), []byte("<?php syntax error here"), s.C.Secret)
+	err = s.installHelper(context.Background(), []byte("<?php syntax error here"), s.C.Secret, false)
 	if err == nil {
 		t.Fatal("broken helper accepted")
 	}

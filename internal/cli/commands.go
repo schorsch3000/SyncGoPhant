@@ -216,7 +216,7 @@ func newInfoCmd() *cobra.Command {
 				limit(i.Limits.MemoryLimit), i.Limits.MaxExecutionTime)
 			fmt.Printf("features   lint %v, zlib %v, exec %v, set_time_limit %v, symlink %v\n", i.Features.Lint, i.Features.Zlib, i.Features.Exec, i.Features.SetTimeLimit, i.Features.Symlink)
 			if i.HelperVersion != helper.Version {
-				fmt.Printf("\nhelper version differs from this sgp (%s); re-render and upload it: sgp helper render\n", helper.Version)
+				return &syncer.VersionError{Helper: i.HelperVersion, Sgp: helper.Version}
 			}
 			return nil
 		},
@@ -269,6 +269,7 @@ func newHelperCmd() *cobra.Command {
 		},
 	}
 	render.Flags().StringVarP(&out, "output", "o", "", "output file, - for stdout (default .sgp/sgp.php)")
+	var downgrade bool
 	update := &cobra.Command{
 		Use:   "update",
 		Short: "Replace the server's helper with this sgp's version (staged, self-tested, old one kept as .bak)",
@@ -278,13 +279,14 @@ func newHelperCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if err := s.UpdateHelper(cmd.Context()); err != nil {
+			if err := s.UpdateHelper(cmd.Context(), downgrade); err != nil {
 				return err
 			}
 			fmt.Printf("helper updated to %s\n", helper.Version)
 			return nil
 		},
 	}
+	update.Flags().BoolVar(&downgrade, "downgrade", false, "replace a newer helper with this older version")
 	rotate := &cobra.Command{
 		Use:   "rotate-key",
 		Short: "Replace your secret on the server and locally",

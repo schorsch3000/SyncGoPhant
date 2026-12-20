@@ -8,6 +8,10 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"syncgophant/internal/helper"
@@ -29,25 +33,113 @@ func RenderHelper(p *project.Project, secretB64 string) (string, error) {
 	})
 }
 
+// VersionError reports that sgp and the helper on the server differ.
+type VersionError struct {
+	Helper, Sgp string
+}
+
+func (e *VersionError) Error() string {
+	if CompareVersions(e.Helper, e.Sgp) < 0 {
+		return fmt.Sprintf("helper %s on the server does not match sgp %s: run sgp helper update", e.Helper, e.Sgp)
+	}
+	return fmt.Sprintf("helper %s on the server does not match sgp %s: update sgp", e.Helper, e.Sgp)
+}
+
+// checkVersion refuses to talk to a helper of another version (all ops
+// except info and self_update). A mismatch seen in the cached info is
+// confirmed with a fresh one, since the helper may have been updated since.
+func (s *Syncer) checkVersion(ctx context.Context) error {
+	s.versionMu.Lock()
+	defer s.versionMu.Unlock()
+	if s.versionOK {
+		return nil
+	}
+	info, err := s.Info(ctx)
+	if err == nil && info.HelperVersion != helper.Version {
+		info, err = s.FreshInfo(ctx)
+	}
+	if err != nil {
+		return err
+	}
+	if info.HelperVersion != helper.Version {
+		return &VersionError{Helper: info.HelperVersion, Sgp: helper.Version}
+	}
+	s.versionOK = true
+	return nil
+}
+
+// CompareVersions compares dotted numeric versions like 0.4.0.
+func CompareVersions(a, b string) int {
+	pa, pb := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; i < max(len(pa), len(pb)); i++ {
+		var x, y int
+		if i < len(pa) {
+			x, _ = strconv.Atoi(pa[i])
+		}
+		if i < len(pb) {
+			y, _ = strconv.Atoi(pb[i])
+		}
+		if x != y {
+			if x < y {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
+}
+
+// updateProtocol picks the newest self_update version both this sgp and
+// the helper speak.
+func updateProtocol(info *remote.Info) (int, error) {
+	theirs := info.UpdateProtocols
+	if len(theirs) == 0 {
+		theirs = []int{1} // helpers before 0.4.0
+	}
+	best := 0
+	for _, p := range helper.UpdateProtocols {
+		if slices.Contains(theirs, p) {
+			best = max(best, p)
+		}
+	}
+	if best == 0 {
+		return 0, fmt.Errorf("the helper %s on the server speaks update protocol %v, this sgp only %v: replace it with sgp helper install (FTP) or upload .sgp/sgp.php manually",
+			info.HelperVersion, theirs, helper.UpdateProtocols)
+	}
+	return best, nil
+}
+
 // installHelper replaces the remote helper safely: stage the new file,
 // test it over HTTP with testSecret, then commit (the helper keeps the old
-// one as .bak) and test again.
-func (s *Syncer) installHelper(ctx context.Context, src []byte, testSecret []byte) error {
-	name, err := s.C.SelfStage(ctx, src)
+// one as .bak) and test again. It works across helper versions: only info
+// and self_update are used, in an update protocol both sides speak.
+func (s *Syncer) installHelper(ctx context.Context, src []byte, testSecret []byte, downgrade bool) error {
+	info, err := s.FreshInfo(ctx)
+	if err != nil {
+		return err
+	}
+	if !downgrade && CompareVersions(info.HelperVersion, helper.Version) > 0 {
+		return fmt.Errorf("the helper %s on the server is newer than this sgp (%s): update sgp instead (or --downgrade)", info.HelperVersion, helper.Version)
+	}
+	proto, err := updateProtocol(info)
+	if err != nil {
+		return err
+	}
+	name, err := s.C.SelfStage(ctx, proto, src, downgrade)
 	if err != nil {
 		return fmt.Errorf("staging the new helper: %w", err)
 	}
 	staged := s.C.With(s.C.StagedURL(name), "", testSecret)
-	info, err := staged.Info(ctx)
-	if err == nil && info.HelperVersion != helper.Version {
-		err = fmt.Errorf("staged helper reports version %s, expected %s", info.HelperVersion, helper.Version)
+	sinfo, err := staged.Info(ctx)
+	if err == nil && sinfo.HelperVersion != helper.Version {
+		err = fmt.Errorf("staged helper reports version %s, expected %s", sinfo.HelperVersion, helper.Version)
 	}
 	if err != nil {
-		s.C.SelfAbort(ctx, name)
+		s.C.SelfAbort(ctx, proto, name)
 		return fmt.Errorf("staged helper failed its self-test, nothing changed: %w", err)
 	}
-	if err := s.C.SelfCommit(ctx, name); err != nil {
-		s.C.SelfAbort(ctx, name)
+	if err := s.C.SelfCommit(ctx, proto, name); err != nil {
+		s.C.SelfAbort(ctx, proto, name)
 		return fmt.Errorf("replacing the helper: %w", err)
 	}
 	if _, err := s.C.With("", "", testSecret).Info(ctx); err != nil {
@@ -56,11 +148,14 @@ func (s *Syncer) installHelper(ctx context.Context, src []byte, testSecret []byt
 	}
 	s.server.Info = nil
 	s.server.save()
+	s.infoOnce = sync.Once{}
+	s.versionOK = false
 	return nil
 }
 
-// UpdateHelper uploads the helper of this sgp version.
-func (s *Syncer) UpdateHelper(ctx context.Context) error {
+// UpdateHelper uploads the helper of this sgp version. Replacing a newer
+// helper needs downgrade.
+func (s *Syncer) UpdateHelper(ctx context.Context, downgrade bool) error {
 	sec, err := s.P.SecretBase64()
 	if err != nil {
 		return err
@@ -69,7 +164,7 @@ func (s *Syncer) UpdateHelper(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := s.installHelper(ctx, []byte(src), s.C.Secret); err != nil {
+	if err := s.installHelper(ctx, []byte(src), s.C.Secret, downgrade); err != nil {
 		return err
 	}
 	return project.WriteFileAtomic(s.P.Path("sgp.php"), []byte(src), 0o600)
@@ -99,7 +194,7 @@ func (s *Syncer) RotateKey(ctx context.Context) error {
 		if src, err = RenderHelper(s.P, newB64); err != nil {
 			return err
 		}
-		if err := s.installHelper(ctx, []byte(src), raw); err != nil {
+		if err := s.installHelper(ctx, []byte(src), raw, false); err != nil {
 			return fmt.Errorf("%w (new secret kept in %s)", err, pending)
 		}
 	} else {

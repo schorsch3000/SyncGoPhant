@@ -16,7 +16,7 @@ func TestHelperUpdateAndRotateKey(t *testing.T) {
 	e := setup(t, "")
 	ctx := context.Background()
 	s := e.syncer()
-	if err := s.UpdateHelper(ctx); err != nil {
+	if err := s.UpdateHelper(ctx, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(e.srv.Root, "sgp.php.bak")); err != nil {

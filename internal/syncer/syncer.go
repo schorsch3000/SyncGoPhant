@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"syncgophant/internal/ignore"
+	"syncgophant/internal/helper"
 	"syncgophant/internal/merge"
 	"syncgophant/internal/plan"
 	"syncgophant/internal/project"
@@ -58,6 +59,9 @@ type Syncer struct {
 	info     *remote.Info
 	infoErr  error
 	server   *serverCache
+
+	versionMu sync.Mutex
+	versionOK bool
 }
 
 // Open prepares a syncer for p.
@@ -85,6 +89,7 @@ func Open(p *project.Project) (*Syncer, error) {
 		Out: os.Stdout, Err: os.Stderr, In: os.Stdin,
 		server: loadServerCache(p.Path("server.json")),
 	}
+	c.Check = s.checkVersion
 	switch p.Config.Transfer.Request {
 	case "multipart":
 		c.Multipart = true
@@ -203,6 +208,9 @@ func (s *Syncer) Analyze(ctx context.Context, scope plan.Scope) (*Analysis, erro
 // RemoteTree fetches the remote manifest for scope, filtered by the ignore
 // rules. exclude lists directories the helper should not walk.
 func (s *Syncer) RemoteTree(ctx context.Context, scope plan.Scope, exclude []string) (plan.Tree, error) {
+	if err := s.checkVersion(ctx); err != nil {
+		return nil, err
+	}
 	prefixes := minimalPrefixes(scope)
 	shards := s.P.Config.Manifest.Shards
 	if s.Shards > 0 {
@@ -246,6 +254,17 @@ func (s *Syncer) RemoteTree(ctx context.Context, scope plan.Scope, exclude []str
 	}
 	wg.Wait()
 	s.status("")
+	for _, err := range errs {
+		var re *remote.Error
+		if errors.As(err, &re) && re.Code == "version" {
+			// The helper changed since the info was cached: one clear error
+			// instead of one per shard.
+			if info, ierr := s.FreshInfo(ctx); ierr == nil && info.HelperVersion != helper.Version {
+				return nil, &VersionError{Helper: info.HelperVersion, Sgp: helper.Version}
+			}
+			return nil, err
+		}
+	}
 	if err := errors.Join(errs...); err != nil {
 		return nil, err
 	}

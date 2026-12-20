@@ -74,5 +74,5 @@ func Start(t testing.TB) *Server {
 
 // Client returns a client for the project subtree root.
 func (s *Server) Client(root string) *remote.Client {
-	return &remote.Client{URL: s.URL, KeyID: "k1", Secret: s.Secret, Root: root}
+	return &remote.Client{URL: s.URL, KeyID: "k1", Secret: s.Secret, Root: root, Version: helper.Version}
 }

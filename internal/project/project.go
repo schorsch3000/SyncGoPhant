@@ -16,6 +16,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"syncgophant/internal/ftpx"
+	"syncgophant/internal/helper"
 	"syncgophant/internal/ignore"
 	"syncgophant/internal/remote"
 )
@@ -285,7 +286,7 @@ func (p *Project) Client() (*remote.Client, error) {
 	tr.MaxIdleConnsPerHost = p.Config.Transfer.Workers + 4
 	return &remote.Client{
 		URL: p.Config.Remote.URL, KeyID: p.Config.Remote.KeyID, Secret: secret,
-		Root: p.Config.Remote.Root,
+		Root: p.Config.Remote.Root, Version: helper.Version,
 		HTTP: &http.Client{Timeout: timeout, Transport: tr},
 	}, nil
 }

@@ -12,7 +12,13 @@ import (
 var source string
 
 // Version is the helper version embedded in sgp.php.
-const Version = "0.3.0"
+const Version = "0.4.0"
+
+// UpdateProtocols are the versions of the helper's self_update op this sgp
+// can speak, oldest first. sgp can replace any helper that shares one of
+// them, so old versions are kept here as long as such helpers may be around.
+// Helpers before 0.4.0 don't report theirs; they speak 1.
+var UpdateProtocols = []int{1}
 
 // Options configure a rendered helper.
 type Options struct {
@@ -24,7 +30,11 @@ type Options struct {
 }
 
 // Render returns the helper source with opts applied.
-func Render(opts Options) (string, error) {
+func Render(opts Options) (string, error) { return RenderFrom(source, opts) }
+
+// RenderFrom applies opts to another helper source (tests use it to run
+// released helpers).
+func RenderFrom(source string, opts Options) (string, error) {
 	const begin, end = "//SGP_CONFIG_BEGIN\n", "//SGP_CONFIG_END\n"
 	i := strings.Index(source, begin)
 	j := strings.Index(source, end)

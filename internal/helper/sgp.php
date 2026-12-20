@@ -15,8 +15,12 @@ const SGP_ALLOW_IPS = array();        // empty = any
 //SGP_CONFIG_END
 // ---- end of configuration ----
 
-const SGP_VERSION = '0.3.0';
+const SGP_VERSION = '0.4.0';
 const SGP_PROTOCOL = 1;
+// Versions of the self_update op this helper accepts. They only change when
+// updating itself changes, so a helper can be replaced by any sgp that speaks
+// one of them, whatever the helper version. The info op never changes.
+const SGP_UPDATE_PROTOCOLS = array(1);
 const SGP_MAX_FRAME = 1048576;
 const SGP_GUARD = "<?php exit; ?>\n";
 const SGP_CLOCK_SKEW = 300;
@@ -976,6 +980,7 @@ function op_info($paths, $p, $in, $out)
         'ok' => true,
         'helper_version' => SGP_VERSION,
         'protocol' => SGP_PROTOCOL,
+        'update_protocols' => SGP_UPDATE_PROTOCOLS,
         'php_version' => PHP_VERSION,
         'os' => PHP_OS,
         'server' => isset($_SERVER['SERVER_SOFTWARE']) ? $_SERVER['SERVER_SOFTWARE'] : '',
@@ -1639,7 +1644,18 @@ function op_key($paths, $p, $in, $out)
 
 function op_self_update($paths, $p, $in, $out)
 {
+    $proto = isset($p['update_protocol']) ? (int)$p['update_protocol'] : 0;
+    if (!in_array($proto, SGP_UPDATE_PROTOCOLS, true)) {
+        throw new SgpError('version', 'helper update protocol ' . $proto . ' is not supported by the helper '
+            . SGP_VERSION . ' (it speaks ' . implode(', ', SGP_UPDATE_PROTOCOLS) . ')');
+    }
     $action = isset($p['action']) ? (string)$p['action'] : '';
+    // Refuse downgrades (an older sgp replacing a newer helper), unless asked.
+    $client = isset($p['version']) ? (string)$p['version'] : '';
+    if ($action === 'stage' && empty($p['downgrade']) && ($client === '' || version_compare($client, SGP_VERSION, '<'))) {
+        throw new SgpError('version', 'sgp ' . ($client === '' ? '(unknown)' : $client) . ' is older than the helper '
+            . SGP_VERSION . ' on the server: update sgp instead (or force a downgrade)');
+    }
     $dir = dirname($paths->self);
     $prefix = basename($paths->stage);
     foreach ((array)@glob($paths->stage . '*.php') as $f) {
@@ -1765,6 +1781,19 @@ function sgp_is_https()
     return isset($_SERVER['HTTP_X_FORWARDED_PROTO']) && strtolower((string)$_SERVER['HTTP_X_FORWARDED_PROTO']) === 'https';
 }
 
+function sgp_check_version($client)
+{
+    if ($client === SGP_VERSION) {
+        return;
+    }
+    if ($client === '' || version_compare($client, SGP_VERSION, '<')) {
+        throw new SgpError('version', 'sgp ' . ($client === '' ? 'before 0.4.0' : $client) . ' does not match the helper '
+            . SGP_VERSION . ' on the server: update sgp');
+    }
+    throw new SgpError('version', 'sgp ' . $client . ' does not match the helper ' . SGP_VERSION
+        . ' on the server: run sgp helper update');
+}
+
 function sgp_main()
 {
     if (!extension_loaded('openssl') || !function_exists('hash_hkdf')) {
@@ -1834,6 +1863,12 @@ function sgp_main()
             'journal', 'locks', 'lock', 'key', 'self_update');
         if (!in_array($op, $ops, true)) {
             throw new SgpError('op', 'unknown op: ' . $op);
+        }
+        // sgp and the helper are released together: everything except info
+        // and self_update (which has its own protocol version) requires the
+        // exact same version.
+        if ($op !== 'info' && $op !== 'self_update') {
+            sgp_check_version(isset($hdr['v']) ? (string)$hdr['v'] : '');
         }
         call_user_func('op_' . $op, $paths, $params, $in, $out);
     } catch (Throwable $e) {

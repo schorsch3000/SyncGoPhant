@@ -42,6 +42,12 @@ type Client struct {
 	// Multipart sends request bodies as multipart/form-data file uploads
 	// (for firewalls that block application/octet-stream).
 	Multipart bool
+	// Version is sent with every request; the helper refuses all ops except
+	// info and self_update unless it matches its own version.
+	Version string
+	// Check, if set, runs before every op except info and self_update and
+	// can refuse it (the client-side version check).
+	Check func(ctx context.Context) error
 }
 
 // StatusError is an HTTP response that did not come from the helper.
@@ -66,6 +72,9 @@ func (e *Error) Error() string { return fmt.Sprintf("helper: %s (%s)", e.Message
 type Info struct {
 	HelperVersion string `json:"helper_version"`
 	Protocol      int    `json:"protocol"`
+	// UpdateProtocols are the self_update versions the helper accepts;
+	// empty for helpers before 0.4.0, which speak 1.
+	UpdateProtocols []int `json:"update_protocols"`
 	PHPVersion    string `json:"php_version"`
 	OS            string `json:"os"`
 	Server        string `json:"server"`
@@ -157,7 +166,12 @@ func (c *Client) call(ctx context.Context, op string, params any, gzipPayload bo
 	if err != nil {
 		return nil, err
 	}
-	hdr := map[string]any{"op": op, "time": time.Now().Unix(), "params": params}
+	if c.Check != nil && op != "info" && op != "self_update" {
+		if err := c.Check(ctx); err != nil {
+			return nil, err
+		}
+	}
+	hdr := map[string]any{"op": op, "time": time.Now().Unix(), "params": params, "v": c.Version}
 	if gzipPayload {
 		hdr["gzip"] = true
 	}
@@ -695,9 +709,30 @@ func (c *Client) Key(ctx context.Context, action, id, secret string, replace boo
 
 // SelfStage uploads a new helper next to the current one and returns its
 // file name. Test it via WithURL(StagedURL(name)) before committing.
-func (c *Client) SelfStage(ctx context.Context, src []byte) (string, error) {
+// selfParams builds self_update parameters in the given update protocol
+// version. Every version a released sgp ever spoke stays here, so old
+// helpers can still be replaced.
+func (c *Client) selfParams(proto int, params map[string]any) (map[string]any, error) {
+	switch proto {
+	case 1:
+		// Helpers before 0.4.0 ignore update_protocol, version and downgrade.
+		params["update_protocol"] = 1
+		params["version"] = c.Version
+		return params, nil
+	}
+	return nil, fmt.Errorf("helper update protocol %d not implemented", proto)
+}
+
+// SelfStage uploads a new helper next to the current one (update protocol
+// proto). A helper refuses to be replaced by an older version unless
+// downgrade is set.
+func (c *Client) SelfStage(ctx context.Context, proto int, src []byte, downgrade bool) (string, error) {
 	sum := sha1.Sum(src)
-	r, err := c.call(ctx, "self_update", map[string]any{"action": "stage", "sha1": hex.EncodeToString(sum[:])}, false,
+	params, err := c.selfParams(proto, map[string]any{"action": "stage", "sha1": hex.EncodeToString(sum[:]), "downgrade": downgrade})
+	if err != nil {
+		return "", err
+	}
+	r, err := c.call(ctx, "self_update", params, false,
 		func(w io.Writer) error { _, err := w.Write(src); return err })
 	if err != nil {
 		return "", err
@@ -712,12 +747,20 @@ func (c *Client) SelfStage(ctx context.Context, src []byte) (string, error) {
 }
 
 // SelfCommit replaces the helper with a staged one; SelfAbort removes it.
-func (c *Client) SelfCommit(ctx context.Context, name string) error {
-	return c.simple(ctx, "self_update", map[string]any{"action": "commit", "name": name}, nil)
+func (c *Client) SelfCommit(ctx context.Context, proto int, name string) error {
+	params, err := c.selfParams(proto, map[string]any{"action": "commit", "name": name})
+	if err != nil {
+		return err
+	}
+	return c.simple(ctx, "self_update", params, nil)
 }
 
-func (c *Client) SelfAbort(ctx context.Context, name string) error {
-	return c.simple(ctx, "self_update", map[string]any{"action": "abort", "name": name}, nil)
+func (c *Client) SelfAbort(ctx context.Context, proto int, name string) error {
+	params, err := c.selfParams(proto, map[string]any{"action": "abort", "name": name})
+	if err != nil {
+		return err
+	}
+	return c.simple(ctx, "self_update", params, nil)
 }
 
 // StagedURL is the URL of a staged helper file.

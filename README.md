@@ -33,6 +33,11 @@ sgp pull        # fetch everything
 `--root` is the part of the webspace this working copy covers, relative to the
 helper's directory.
 
+sgp and the helper on the server must have the same version; everything except
+`sgp helper update` refuses to run otherwise and says which side to update.
+After upgrading sgp, run `sgp helper update` once (it can replace any older
+helper). Colleagues then need the same sgp version.
+
 ## Daily use
 
 ```sh
