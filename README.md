@@ -64,7 +64,8 @@ between the server and your machine.
 `sgp ignored` lists what is ignored, `sgp check-ignore <path>` explains why.
 `sgp ignore <paths>` adds exact rules for paths (absolute or relative to the
 current directory) to the root `.sgpignore`; `sgp unignore <paths>` removes
-them again, but refuses paths ignored by wildcard or other hand-written rules.
+exact rules for them from the root or nested `.sgpignore` files, but refuses
+paths ignored by wildcard or other hand-written rules.
 
 Per-path modes in `.sgp/config.yaml`:
 
