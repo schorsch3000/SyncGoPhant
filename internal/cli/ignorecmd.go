@@ -31,82 +31,121 @@ func ignoreTarget(p *project.Project, arg string) (string, bool, error) {
 	return rel, strings.HasSuffix(arg, "/") || isDirMatch(p.Abs(rel)), nil
 }
 
-func readRootIgnore(p *project.Project) ([]string, error) {
-	b, err := os.ReadFile(p.Abs(ignore.FileName))
-	if os.IsNotExist(err) {
-		return nil, nil
+// ignoreFileFor resolves the ignore file to write: --ignorefile (a
+// directory or an ignore file, absolute or relative to the current
+// directory), --here (the current directory) or the root file. It returns
+// the file's project-relative path and its directory ("" = root).
+func ignoreFileFor(p *project.Project, here bool, file string) (source, dir string, err error) {
+	switch {
+	case file != "" && here:
+		return "", "", errors.New("use either --here or --ignorefile")
+	case here:
+		file = "."
+	case file == "":
+		return ignore.FileName, "", nil
 	}
+	d, err := cwd()
 	if err != nil {
-		return nil, err
+		return "", "", err
 	}
-	s := strings.TrimSuffix(string(b), "\n")
-	if s == "" {
-		return nil, nil
+	abs := file
+	if !filepath.IsAbs(abs) {
+		abs = filepath.Join(d, abs)
 	}
-	return strings.Split(s, "\n"), nil
-}
-
-func writeRootIgnore(p *project.Project, lines []string) error {
-	out := strings.Join(lines, "\n")
-	if out != "" {
-		out += "\n"
+	if filepath.Base(abs) == ignore.FileName && !isDirMatch(abs) {
+		abs = filepath.Dir(abs)
+	} else if st, err := os.Stat(abs); err != nil || !st.IsDir() {
+		return "", "", fmt.Errorf("%s: not a directory or %s file", file, ignore.FileName)
 	}
-	return project.WriteFileAtomic(p.Abs(ignore.FileName), []byte(out), 0o644)
+	rel, err := p.Rel(d, abs)
+	if err != nil {
+		return "", "", err
+	}
+	if rel == project.DirName || strings.HasPrefix(rel, project.DirName+"/") {
+		return "", "", fmt.Errorf("%s: inside %s", file, project.DirName)
+	}
+	return path.Join(rel, ignore.FileName), rel, nil
 }
 
 func newIgnoreCmd() *cobra.Command {
-	return &cobra.Command{
+	var here bool
+	var file string
+	cmd := &cobra.Command{
 		Use:   "ignore <paths...>",
-		Short: "Add paths to the root " + ignore.FileName + " (absolute or relative to the current directory)",
-		Long: `Add paths to the root ` + ignore.FileName + ` as exact, anchored rules.
+		Short: "Add exact rules for paths to an " + ignore.FileName + " (root by default)",
+		Long: `Add paths (absolute or relative to the current directory) as exact,
+anchored rules to the root ` + ignore.FileName + `, or with --here to the one in the
+current directory, or with --ignorefile to the one in the given directory.
+The paths must lie below that file's directory.
 
 Ignored paths are left alone on both sides: nothing is deleted, they just
 stop being synced.`,
+		Example: `  sgp ignore cache/                 # root .sgpignore: /lib/cache/
+  sgp ignore --here cache/          # ./.sgpignore: /cache/
+  sgp ignore --ignorefile .. foo    # ../.sgpignore: /lib/foo`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			p, err := loadProject()
 			if err != nil {
 				return err
 			}
-			lines, err := readRootIgnore(p)
+			source, dir, err := ignoreFileFor(p, here, file)
 			if err != nil {
 				return err
 			}
-			orig := append([]string(nil), lines...)
+			files := &ignoreFiles{p: p, lines: map[string][]string{}}
+			lines, err := files.get(source)
+			if err != nil {
+				return err
+			}
 			var added []string
 			for _, arg := range args {
 				rel, isDir, err := ignoreTarget(p, arg)
 				if err != nil {
 					return err
 				}
-				m, err := p.Matcher()
+				sub := rel
+				if dir != "" {
+					if !strings.HasPrefix(rel, dir+"/") {
+						return fmt.Errorf("%s: not below %s/, where %s is", arg, dir, source)
+					}
+					sub = rel[len(dir)+1:]
+				}
+				m, err := files.matcher()
 				if err != nil {
 					return err
 				}
-				m.AddRules("", ignore.FileName, lines)
 				if mt := m.Match(rel, isDir); mt.Ignored {
 					fmt.Printf("%s: already ignored by %s\n", arg, describe(mt))
 					continue
 				}
-				lines = append(lines, ignore.EscapePath(rel, isDir))
-				m.AddRules("", ignore.FileName, lines)
+				lines = append(lines, ignore.EscapePath(sub, isDir))
+				files.lines[source] = lines
+				if m, err = files.matcher(); err != nil {
+					return err
+				}
 				if mt := m.Match(rel, isDir); !mt.Ignored {
 					return fmt.Errorf("%s: would still not be ignored (re-included by %s); nothing changed", arg, describe(mt))
 				}
 				added = append(added, arg)
 			}
-			if len(lines) == len(orig) {
+			if len(added) == 0 {
 				return nil
 			}
-			if err := writeRootIgnore(p, lines); err != nil {
+			files.changed = append(files.changed, source)
+			if err := files.save(); err != nil {
 				return err
 			}
 			for _, a := range added {
-				fmt.Printf("ignored %s\n", a)
+				fmt.Printf("ignored %s (%s)\n", a, source)
 			}
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&here, "here", false, "write to the "+ignore.FileName+" in the current directory")
+	cmd.Flags().StringVar(&file, "ignorefile", "", "write to the "+ignore.FileName+" in this directory (or this "+ignore.FileName+" file)")
+	cmd.MarkFlagDirname("ignorefile")
+	return cmd
 }
 
 func newUnignoreCmd() *cobra.Command {

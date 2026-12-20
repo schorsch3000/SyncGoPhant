@@ -523,7 +523,7 @@ All path arguments are relative to the current directory and narrow the operatio
 | `sgp watch [paths]` | watch mode |
 | `sgp ignored [paths]` | list ignored paths with matching rule |
 | `sgp check-ignore <paths>` | explain why a path is (not) ignored |
-| `sgp ignore <paths>` | add exact, anchored rules (`/path`, `/dir/`, glob characters escaped) to the root `.sgpignore`; paths are absolute or relative to the cwd; already ignored paths are reported and skipped |
+| `sgp ignore <paths>` | add exact, anchored rules (`/path`, `/dir/`, glob characters escaped) to the root `.sgpignore`, or with `--here` to the one in the cwd, or with `--ignorefile <dir or file>` to the one in that directory (paths must lie below it; rules are relative to it); paths are absolute or relative to the cwd; already ignored paths are reported and skipped |
 | `sgp unignore <paths>` | remove the exact rules for paths from the root or nested `.sgpignore` files (all of them, if several match); refuses (and changes nothing) if the path is ignored by a wildcard or any-depth rule, a config rule, a built-in, or an ignored parent. A nested file left empty is removed, the root file is kept |
 | `sgp rules [paths]` | show effective modes |
 | `sgp history <path>` | list saved versions; `sgp restore <path> <version>` |

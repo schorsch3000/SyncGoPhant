@@ -63,7 +63,8 @@ between the server and your machine.
 `.sgpignore` files (gitignore syntax, nested files supported) exclude paths.
 `sgp ignored` lists what is ignored, `sgp check-ignore <path>` explains why.
 `sgp ignore <paths>` adds exact rules for paths (absolute or relative to the
-current directory) to the root `.sgpignore`; `sgp unignore <paths>` removes
+current directory) to the root `.sgpignore` (`--here`: the one in the current
+directory, `--ignorefile <dir>`: the one in that directory); `sgp unignore <paths>` removes
 exact rules for them from the root or nested `.sgpignore` files, but refuses
 paths ignored by wildcard or other hand-written rules.
 
