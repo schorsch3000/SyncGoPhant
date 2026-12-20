@@ -361,3 +361,56 @@ const DefaultFile = `# SyncGoPhant ignore rules (gitignore syntax).
 .DS_Store
 4913
 `
+
+// EscapePath returns an ignore rule that matches exactly rel (relative to
+// the ignore file's directory): anchored, with glob characters escaped.
+func EscapePath(rel string, isDir bool) string {
+	var b strings.Builder
+	b.WriteByte('/')
+	for _, c := range rel {
+		if strings.ContainsRune(`*?[\`, c) {
+			b.WriteByte('\\')
+		}
+		b.WriteRune(c)
+	}
+	s := b.String()
+	if strings.HasSuffix(s, " ") {
+		s = s[:len(s)-1] + `\ `
+	}
+	if isDir {
+		s += "/"
+	}
+	return s
+}
+
+// LiteralPath reports whether an ignore pattern matches exactly one path:
+// anchored, not negated, no wildcards. It returns that path (relative to
+// the ignore file's directory).
+func LiteralPath(pattern string) (string, bool) {
+	p := strings.TrimSuffix(pattern, "\r")
+	for strings.HasSuffix(p, " ") && !strings.HasSuffix(p, `\ `) {
+		p = p[:len(p)-1]
+	}
+	if p == "" || p[0] == '!' || p[0] == '#' {
+		return "", false
+	}
+	p = strings.TrimRight(p, "/")
+	if !strings.Contains(p, "/") {
+		return "", false // matches at any depth
+	}
+	p = strings.TrimPrefix(p, "/")
+	var b strings.Builder
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		switch {
+		case c == '\\' && i+1 < len(p):
+			i++
+			b.WriteByte(p[i])
+		case c == '*' || c == '?' || c == '[':
+			return "", false
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String(), b.Len() > 0
+}

@@ -92,3 +92,34 @@ func TestFilesOnDisk(t *testing.T) {
 		t.Fatal("nested working copy not ignored")
 	}
 }
+
+func TestEscapeAndLiteralPath(t *testing.T) {
+	for _, c := range []struct {
+		rel   string
+		isDir bool
+	}{{"a/b.txt", false}, {"we*ird [x]?/f", false}, {"dir", true}, {`back\slash`, false}, {"#x", false}, {"!x", false}, {"trail ", false}} {
+		rule := EscapePath(c.rel, c.isDir)
+		lit, ok := LiteralPath(rule)
+		if !ok || lit != c.rel {
+			t.Errorf("%q: rule %q gives %q %v", c.rel, rule, lit, ok)
+		}
+		m := New("")
+		m.AddRules("", FileName, []string{rule})
+		if !m.Ignored(c.rel, c.isDir) {
+			t.Errorf("%q: rule %q does not match", c.rel, rule)
+		}
+		if m.Ignored("other/"+c.rel, c.isDir) {
+			t.Errorf("%q: rule %q matches at depth", c.rel, rule)
+		}
+	}
+	for _, p := range []string{"*.log", "build/", "foo", "/a/*.txt", "!/a/b", "/a/b?", "/a/[ab]", "# /a"} {
+		if lit, ok := LiteralPath(p); ok {
+			t.Errorf("%q treated as literal %q", p, lit)
+		}
+	}
+	for p, want := range map[string]string{"/a/b": "a/b", "a/b/": "a/b", "/build/": "build"} {
+		if lit, ok := LiteralPath(p); !ok || lit != want {
+			t.Errorf("%q: got %q %v", p, lit, ok)
+		}
+	}
+}

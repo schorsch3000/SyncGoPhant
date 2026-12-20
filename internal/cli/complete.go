@@ -278,7 +278,7 @@ func setupCompletion(root *cobra.Command) {
 			c.ValidArgsFunction = changedCompletion(isConflict)
 		case "diff":
 			c.ValidArgsFunction = changedCompletion(isChange)
-		case "status", "sync", "ignored", "rules", "history", "watch", "plan", "lock", "unlock", "log":
+		case "status", "sync", "ignored", "ignore", "rules", "history", "watch", "plan", "lock", "unlock", "log":
 			c.ValidArgsFunction = treeCompletion
 		case "check-ignore":
 			c.ValidArgsFunction = func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
