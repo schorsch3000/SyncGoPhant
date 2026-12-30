@@ -438,7 +438,9 @@ func PrintReport(s *Syncer, rep *Report) {
 	if n := rep.Done[plan.Conflict]; n > 0 {
 		parts = append(parts, fmt.Sprintf("%d resolved", n))
 	}
-	printEntries(s.Out, rep.Entries)
+	if !s.Quiet {
+		printEntries(s.Out, rep.Entries)
+	}
 	for _, n := range rep.Notes {
 		fmt.Fprintln(s.Err, paint(colBlue, "i ")+n)
 	}

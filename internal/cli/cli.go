@@ -21,6 +21,7 @@ import (
 type globals struct {
 	dir     string
 	verbose bool
+	quiet   bool
 	noColor bool
 }
 
@@ -60,6 +61,7 @@ remote change unknowingly.`,
 	pf := root.PersistentFlags()
 	pf.StringVarP(&g.dir, "dir", "C", "", "run as if started in `dir`")
 	pf.BoolVarP(&g.verbose, "verbose", "v", false, "show more detail")
+	pf.BoolVarP(&g.quiet, "quiet", "q", false, "don't list the handled paths, only the summary")
 	pf.BoolVar(&g.noColor, "no-color", false, "disable colors")
 
 	root.AddCommand(
@@ -114,6 +116,7 @@ func openSyncer() (*syncer.Syncer, error) {
 		return nil, err
 	}
 	s.Verbose = g.verbose
+	s.Quiet = g.quiet
 	s.Annotate = true
 	s.TTY = isTerminal(os.Stdin)
 	s.Progress = isTerminal(os.Stderr)

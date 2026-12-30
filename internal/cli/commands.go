@@ -193,6 +193,7 @@ func newCloneCmd() *cobra.Command {
 			s.TTY = isTerminal(os.Stdin)
 			s.Progress = isTerminal(os.Stderr)
 			s.Verbose = g.verbose
+			s.Quiet = g.quiet
 			return runSync(cmd, s, nil, plan.Down, syncer.Options{Yes: yes})
 		},
 	}

@@ -39,6 +39,7 @@ type Syncer struct {
 	TTY      bool      // In is interactive: deletes can be confirmed
 	Progress bool      // Err is a terminal: show progress
 	Verbose  bool
+	Quiet    bool // reports: summary only, no list of handled paths
 
 	opts    Options
 	histDir string

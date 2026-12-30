@@ -109,6 +109,8 @@ pull          remote.txt
 done: 2 push, 1 pull, 1 delete remote, 1 mkdir remote
 ```
 
+With `-q` (`--quiet`) only the summary line is printed.
+
 Every upload is a compare-and-swap. The server replaces a file only if it
 still has the content `sgp` saw when it made the plan. If someone changed it
 in the meantime, the upload is refused and reported, and the next run shows
