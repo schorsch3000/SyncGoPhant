@@ -1,1 +1,25 @@
+# git-release configuration. All keys are optional.
+
+# Release branch. Default: the remote's default branch.
+# branch = "main"
+
+# Tag style: "v" (v1.2.3) or "" (1.2.3). Auto-detected from existing tags.
 tag_prefix = "v"
+
+# Create a signed tag.
+# sign = false
+
+# Create an annotated tag (ignored when sign = true).
+# annotated = true
+
+# Checks. Run in order, stop at the first failure. Must not modify the worktree.
+# pre = ["make test", "make lint"]
+
+# File changes for the release. Tracked-file changes are committed as "release: <tag>".
+# Environment: GIT_RELEASE_VERSION, GIT_RELEASE_TAG, GIT_RELEASE_PREVIOUS, GIT_RELEASE_BRANCH
+# bump = [
+#   "jq '.version=\"$GIT_RELEASE_VERSION\"' package.json > package.json.tmp && mv package.json.tmp package.json",
+# ]
+
+# Runs after the tag exists. Nothing is pushed unless you do it here.
+post = ["git push origin HEAD --follow-tags"]
