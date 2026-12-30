@@ -512,6 +512,62 @@ transfer rate and the estimated time left. The estimate counts a per-file
 overhead too, so many small files and a few big ones give comparable times.
 Without a terminal, or in watch mode, no progress is shown.
 
+## Snapshots into git
+
+`sgp snapshot` commits the current remote state into a bare git repository,
+for example every 15 minutes from cron. It builds a history of the webspace
+without a local copy of the files:
+
+```sh
+sgp snapshot --git /srv/git/site.git --init   # first run: create the repository
+sgp snapshot -n                               # show what the next commit would contain
+```
+
+```
+*/15 * * * * sgp -C /srv/sgp/site snapshot -q
+```
+
+- **Only the remote side is read.** Local files, the sync state and the
+  history of the working copy are not touched, so it can run from your normal
+  working copy or from a directory with nothing but `.sgp/` (config and
+  secret). Ignore rules, modes and `include` apply as for pull. A separate key
+  (`sgp key add snapshot`) keeps it apart from people in `sgp log`.
+- **Incremental and streaming.** The helper reports git blob ids for this
+  (only when asked, so normal syncs don't pay for it), so unchanged files are
+  recognized without downloading them. Changed files stream from the helper
+  straight into git; nothing is written to disk except the repository.
+- **A commit only when something changed.** Otherwise it prints `no changes`
+  (nothing at all with `-q`). Symlinks are committed as symlinks, the
+  executable bit is kept.
+- **Empty directories** get a `.gitkeep` placeholder (see
+  [configuration](configuration.md#snapshot)), which is removed again when the
+  directory gets content or disappears.
+- **Files that change while being downloaded** are fetched once more after a
+  few seconds. If they still don't match, their previous version stays in the
+  commit and a warning is printed; the next run picks them up.
+- **The repository must exist** (`--init` creates it), and only one snapshot
+  runs at a time per repository. With `snapshot.push` the branch is pushed
+  after every commit.
+
+The commit message has the time and the counts as subject and one aligned
+line per path:
+
+```
+remote update 2026-12-30 14:05:00: 3 added, 1 changed, 2 deleted
+
+added     cache/
+deleted   old.php
+changed   index.php
+added     keep/.gitkeep (FROM THE REMOTE, not a placeholder)
+summarize vendor/lib/ (812 added, 4 deleted)
+```
+
+Above `snapshot.max_lines` (1000) lines, the folder with the most lines is
+folded into one `summarize` line, repeatedly, until the body fits.
+
+The snapshot sees the remote as it is at each run: several changes between two
+runs end up in one commit.
+
 ## Shell completion
 
 Completion knows the state of the working copy:

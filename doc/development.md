@@ -56,6 +56,8 @@ local (Linux)                                         webspace
 | `helper/` (PHP) | Source of the helper: composer project, namespace `SyncGoPhant\Helper`, built into `internal/helper/sgp.php` (section 5). |
 | `internal/merge` | 3-way merge via `git merge-file -p` (fallback `diff3 -m`), conflict-marker detection, external merge tools. |
 | `internal/ftpx` | Minimal FTP upload (explicit/implicit TLS or plain) for `sgp helper install`. |
+| `internal/gitx` | Bare git repositories via the `git` binary: `ls-tree`, a `fast-import` writer (blobs, commits; refs only move fast-forward), push, a non-blocking repository lock, `BlobHash`. |
+| `internal/snapshot` | `sgp snapshot`: desired tree from the manifest (with git blob ids), diff against the branch tip, streaming download into fast-import, refetch of files that changed meanwhile, commit message with folder summarization. |
 
 The planner and the executor are separated: `plan.Build` is a pure function over three maps, which makes it easy to test; all side effects live in `syncer`.
 
@@ -385,8 +387,9 @@ Header fields: `ok`, `helper_version`, `protocol` (1), `update_protocols` (array
 | `s` | size (files), target length (links) |
 | `h` | sha1 (files), link hash (links) |
 | `k` | symlink target (links; helpers before 0.3.0 omit it) |
+| `g` | git blob id, `sha1("blob <size>\0" + content)` (files; only with `githash: true`, helpers from 0.6.0) |
 
-The client warns about `e` entries and drops them. After a full, unscoped manifest the result is stored in `.sgp/cache/manifest.json`.
+With `githash: true` (sent by `sgp snapshot` only) files also get `g`; it is computed in the same pass as the sha1 and cached, so normal manifests never pay for it. The client warns about `e` entries and keeps them as type "other", so they are skipped instead of looking deleted. After a full, unscoped manifest the result is stored in `.sgp/cache/manifest.json`.
 
 #### `get`
 
@@ -565,7 +568,7 @@ Data dir contents:
 
 ### Hash cache
 
-`HashCache` maps a path to `[size, mtime, ctime, inode, sha1]`. A file is rehashed only if one of the four keys changed. Hashes of files whose mtime or ctime is less than 2 seconds old are returned but not cached (same racy rule as locally). After the walk, `save` merges under the `hashcache` lock: entries this walk was responsible for (inside the prefixes, not excluded, in its shard) and didn't see are removed, other shards' and prefixes' entries are kept. The file is rewritten only if something changed. A no-change manifest is therefore a stat walk.
+`HashCache` maps a path to `[size, mtime, ctime, inode, sha1]`, plus the git blob id as a sixth element once a `githash` manifest computed it (a cached entry without it is rehashed, reading the file once for both hashes). A file is rehashed only if one of the four keys changed. Hashes of files whose mtime or ctime is less than 2 seconds old are returned but not cached (same racy rule as locally). After the walk, `save` merges under the `hashcache` lock: entries this walk was responsible for (inside the prefixes, not excluded, in its shard) and didn't see are removed, other shards' and prefixes' entries are kept. The file is rewritten only if something changed. A no-change manifest is therefore a stat walk.
 
 ### Commit
 
@@ -603,7 +606,7 @@ Client side (`syncer.lintMode`): `lint.php` = `remote`, `local` (`php -n -l` on 
 - **`info` is frozen forever.** It is the one op every sgp and every helper understand, so versions can always be compared. Never change its request or remove fields from its response.
 - **Update protocols.** `self_update` has its own version, independent of the release version: `helper.UpdateProtocols` (Go), `Sgp::UPDATE_PROTOCOLS` (PHP), and `Client.selfParams`, which builds the parameters for each protocol. Helpers before 0.4.0 don't report `update_protocols` and speak 1. sgp uses the newest protocol both sides know (`updateProtocol`); if none is shared it points to `sgp helper install` (FTP) or a manual upload. **Keep every protocol a released sgp ever spoke** in all three places, so any older helper can still be replaced. Add a new protocol only when the update procedure itself changes.
 - **No silent downgrade.** `sgp helper update` refuses to replace a newer helper (client check in `installHelper`), and the helper refuses to stage from an older or unversioned sgp; `--downgrade` overrides both.
-- **Released helpers in tests.** `internal/syncer/testdata/sgp-0.3.0.php` is the released 0.3.0 helper; `TestUpdateFromReleasedHelper` renders it with `helper.RenderFrom` and checks that the current sgp refuses to sync with it but can update it. When releasing, consider adding the previous release's helper there (with a matching test) so updates from it stay covered.
+- **Released helpers in tests.** `internal/syncer/testdata/sgp-<version>.php` are released helpers (0.3.0, 0.4.0, 0.5.0); `TestUpdateFromReleasedHelper` renders each with `helper.RenderFrom` and checks that the current sgp refuses to sync with it but can update it. When releasing, consider adding the previous release's helper there (with a matching test) so updates from it stay covered.
 
 ---
 
@@ -671,6 +674,19 @@ On a terminal, transfers show `files/total, bytes/total, rate, ETA`, redrawn at 
 
 ---
 
+### Snapshots (`sgp snapshot`)
+
+`internal/snapshot` never reads or writes local files or the sync state. One run:
+
+1. Open the bare repository (`--init` creates it with `HEAD` on the branch), take the non-blocking lock `sgp-snapshot.lock` in it, read the branch tip and its tree (`git ls-tree -r -z`).
+2. Fetch the manifest with `githash` (`Syncer.GitHash`), scoped and filtered like a pull.
+3. Desired tree: files (`100644`/`100755` from the remote mode's x bits, blob id from `g`), symlinks (`120000`, blob id computed from the target), a placeholder (empty blob) in every directory without entries if `empty_dirs` is on, and the current version for remote entries that can't be read. The diff against the tip gives added, changed and deleted paths; nothing to do means no commit.
+4. Changed files are downloaded with `get` in batches (parallel workers) and written into one `git fast-import` process as blobs; files up to 8 MiB are buffered first, larger ones stream while holding the importer. Each blob's id is computed while writing and compared with the manifest.
+5. Mismatches and vanished files are collected; after `retry_delay` they are looked up again with a fresh manifest and downloaded once more. Files that still don't match keep their current version (new ones are left out) and are reported.
+6. One commit with an explicit parent (fast-import refuses non-fast-forward ref updates, so a concurrent writer makes the run fail instead of losing commits), deletions before additions, then the optional push.
+
+The message (`snapshot.Message`) has a subject with time and counts and one line per path, labels padded to the same width. Above `max_lines`, the folder with the most lines directly in it (ties: the deeper one) is replaced by a `summarize <dir>/ (counts)` line, repeatedly, up to the root. Placeholders show as their directory (`added dir/`, `deleted dir/`, `changed dir/ (placeholder)`); a remote file named like the placeholder is marked `(FROM THE REMOTE, not a placeholder)`.
+
 ## 9. Building and testing
 
 ### Build
@@ -686,7 +702,7 @@ go test ./...
 ```
 
 - Most syncer and remote tests are integration tests: `remotetest.Start` renders the real helper (with `SGP_ALLOW_HTTP` and a fixed test key) into a temp docroot and runs `php -d post_max_size=64M -S 127.0.0.1:<port>` with `PHP_CLI_SERVER_WORKERS=4`. They need a `php` binary in `PATH` (with openssl and zlib) and are skipped without one.
-- `internal/syncer/version_test.go` covers version mismatches in both directions, the helper-side checks for old and unversioned clients, forced downgrades, and updating the released 0.3.0 helper from `testdata/`.
+- `internal/syncer/version_test.go` covers version mismatches in both directions, the helper-side checks for old and unversioned clients, forced downgrades, and updating the released helpers from `testdata/`.
 - The FTP test (`internal/ftpx`) runs only if `SGP_TEST_FTP_PYTHON` names a Python interpreter with `pyftpdlib` installed, e.g. `SGP_TEST_FTP_PYTHON=/path/to/venv/bin/python`.
 - Merge tests need `git` or `diff3`.
 

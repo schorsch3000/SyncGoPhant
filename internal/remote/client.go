@@ -109,6 +109,8 @@ type Entry struct {
 	Hash  string `json:"h"`
 	// Target is the symlink target (type l).
 	Target string `json:"k,omitempty"`
+	// GitHash is git's blob id, only with ManifestOptions.GitHash.
+	GitHash string `json:"g,omitempty"`
 }
 
 // Result is the per-path outcome of a write operation.
@@ -311,6 +313,7 @@ type ManifestOptions struct {
 	Exclude  []string // project-relative directories to skip entirely
 	Shard    int
 	Shards   int
+	GitHash  bool // also report git blob ids (Entry.GitHash) for files
 }
 
 // Manifest lists remote entries. fn is called for every entry with a
@@ -322,7 +325,7 @@ func (c *Client) Manifest(ctx context.Context, opts ManifestOptions, fn func(Ent
 	}
 	params := map[string]any{
 		"prefix": c.full(opts.Prefix), "exclude": excl,
-		"shard": opts.Shard, "shards": max(opts.Shards, 1), "gzip": true,
+		"shard": opts.Shard, "shards": max(opts.Shards, 1), "gzip": true, "githash": opts.GitHash,
 	}
 	if len(opts.Prefixes) > 0 {
 		pre := make([]string, len(opts.Prefixes))

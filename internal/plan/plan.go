@@ -28,6 +28,8 @@ type Entry struct {
 	Hash   string
 	Mode   string
 	Target string // symlink target
+	// GitHash is git's blob id of a remote file, only when asked for (snapshot).
+	GitHash string
 }
 
 // LinkHash is the content hash of a symlink: it covers the target only, and

@@ -73,7 +73,7 @@ remote change unknowingly.`,
 		newHelperCmd(), newProbeCmd(), newRulesCmd(), newRefreshCmd(),
 		newPlanCmd(), newApplyCmd(),
 		newKeyCmd(), newLogCmd(), newLockCmd(false), newLockCmd(true), newLocksCmd(),
-		newVersionCmd(),
+		newVersionCmd(), newSnapshotCmd(),
 	)
 	setupCompletion(root)
 	return root

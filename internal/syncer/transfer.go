@@ -33,6 +33,9 @@ var rawExt = map[string]bool{
 	".pdf": true, ".woff": true, ".woff2": true, ".jar": true, ".docx": true, ".xlsx": true, ".pptx": true,
 }
 
+// Compressible reports whether p is worth gzipping in transfers.
+func (s *Syncer) Compressible(p string) bool { return s.compressible(p) }
+
 func (s *Syncer) compressible(p string) bool {
 	switch s.P.Config.Transfer.Compress {
 	case "never":

@@ -113,7 +113,7 @@ func TestHelperRefusesUnversionedClient(t *testing.T) {
 // Released helpers are still replaced, in the update protocol they speak.
 // Add the helper of every release here.
 func TestUpdateFromReleasedHelper(t *testing.T) {
-	for _, v := range []string{"0.3.0", "0.4.0"} {
+	for _, v := range []string{"0.3.0", "0.4.0", "0.5.0"} {
 		t.Run(v, func(t *testing.T) {
 			e := setup(t, "")
 			old, err := os.ReadFile("testdata/sgp-" + v + ".php")

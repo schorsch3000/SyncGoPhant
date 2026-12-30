@@ -28,6 +28,8 @@ the same webspace, each with their own key. Linux only.
   locks.
 - Symlinks are synced as links and never followed. Empty directories are
   synced too.
+- `sgp snapshot`: commit the remote state into a bare git repository, e.g.
+  from cron, without a local copy.
 - Shell completion for bash, zsh and fish that knows what changed.
 - All traffic is encrypted and authenticated, on top of HTTPS.
 
@@ -116,6 +118,7 @@ sgp history index.php     # saved versions (local history and server trash)
 sgp restore index.php L20261220-143000
 sgp ignore var/cache/     # stop syncing a path
 sgp unignore var/cache/   # sync it again
+sgp snapshot              # commit the remote state into a bare git repository
 ```
 
 Path arguments narrow a command to part of the tree and are relative to the

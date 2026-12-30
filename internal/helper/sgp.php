@@ -1,5 +1,5 @@
 <?php
-// SyncGoPhant helper 0.5.0, built from helper/ (do not edit; see doc/development.md).
+// SyncGoPhant helper 0.6.0, built from helper/ (do not edit; see doc/development.md).
 // Compatible with PHP 7.4 and 8.x. Requires ext-openssl.
 //
 // All requests and responses are encrypted envelopes (AES-256-GCM, keys
@@ -623,31 +623,77 @@ final class HashCache
     }
 
     /**
+     * Returns the sha1 of a file and, if $git is set, also git's blob id
+     * (sha1 of "blob <size>\0" + content); null if unreadable. Git ids are
+     * only computed when asked, and cached alongside the sha1.
+     *
      * @param array<int|string, int> $st
+     *
+     * @return array{0: string, 1: ?string}|null
      */
-    public function hash(string $rel, string $abs, array $st): ?string
+    public function hash(string $rel, string $abs, array $st, bool $git = false): ?array
     {
         $key = [$st['size'], $st['mtime'], $st['ctime'], $st['ino']];
         $cached = $this->entries[$rel] ?? null;
-        if (is_array($cached) && count($cached) === 5 && array_slice($cached, 0, 4) === $key && is_string($cached[4])) {
-            $key[] = $cached[4];
-            $this->seen[$rel] = $key;
+        if (is_array($cached) && in_array(count($cached), [5, 6], true) && array_slice($cached, 0, 4) === $key && is_string($cached[4])) {
+            $gitHash = isset($cached[5]) && is_string($cached[5]) ? $cached[5] : null;
+            if (!$git || $gitHash !== null) {
+                $this->seen[$rel] = $gitHash === null ? [...$key, $cached[4]] : [...$key, $cached[4], $gitHash];
 
-            return $cached[4];
+                return [$cached[4], $gitHash];
+            }
         }
-        $h = @sha1_file($abs);
-        if ($h === false) {
+        $hashes = $git ? self::hashBoth($abs, $st['size']) : self::sha1Only($abs);
+        if ($hashes === null) {
             return null;
         }
         // Files modified within the last seconds may change again within the
         // same mtime second; don't trust the cache for them.
         if ($st['mtime'] < time() - 2 && $st['ctime'] < time() - 2) {
-            $key[] = $h;
-            $this->seen[$rel] = $key;
+            $this->seen[$rel] = $hashes[1] === null ? [...$key, $hashes[0]] : [...$key, $hashes[0], $hashes[1]];
             $this->changed = true;
         }
 
-        return $h;
+        return $hashes;
+    }
+
+    /**
+     * @return array{0: string, 1: null}|null
+     */
+    private static function sha1Only(string $abs): ?array
+    {
+        $h = @sha1_file($abs);
+
+        return $h === false ? null : [$h, null];
+    }
+
+    /**
+     * Reads the file once for both hashes.
+     *
+     * @return array{0: string, 1: string}|null
+     */
+    private static function hashBoth(string $abs, int $size): ?array
+    {
+        $fh = @fopen($abs, 'rb');
+        if ($fh === false) {
+            return null;
+        }
+        $plain = hash_init('sha1');
+        $git = hash_init('sha1');
+        hash_update($git, 'blob ' . $size . "\0");
+        while (!feof($fh)) {
+            $chunk = fread($fh, 1048576);
+            if ($chunk === false) {
+                fclose($fh);
+
+                return null;
+            }
+            hash_update($plain, $chunk);
+            hash_update($git, $chunk);
+        }
+        fclose($fh);
+
+        return [hash_final($plain), hash_final($git)];
     }
 
     /**
@@ -1690,7 +1736,7 @@ final class SelfUpdateOp implements Operation
 final class Sgp
 {
     /** Must equal helper.Version in the Go code: sgp and the helper are released together. */
-    public const VERSION = '0.5.0';
+    public const VERSION = '0.6.0';
 
     public const PROTOCOL = 1;
 
@@ -2589,7 +2635,8 @@ final class LocksOp implements Operation
 /**
  * Lists the tree as gzip-able JSON lines: p (path), t (f/d/l/o, e =
  * unreadable), m (mtime), o (mode), and for files s (size) and h (sha1), for
- * symlinks k (target), s and h (link hash). Several prefixes may be given
+ * symlinks k (target), s and h (link hash). With `githash`, files also get g
+ * (git's blob id, computed only when asked). Several prefixes may be given
  * (watch mode lists just the changed paths), excluded directories are not
  * walked, and the work can be split into shards by crc32 of the path.
  */
@@ -2602,6 +2649,9 @@ final class ManifestOp implements Operation
     private Sealer $out;
 
     private HashCache $cache;
+
+    /** Also report git's blob ids (g), for sgp snapshot. */
+    private bool $git = false;
 
     public function run(Context $c, Params $p, Input $in, Sealer $out): void
     {
@@ -2642,6 +2692,7 @@ final class ManifestOp implements Operation
             return true;
         };
 
+        $this->git = $p->bool('githash');
         $cache = new HashCache($paths);
         $this->out = $out;
         $this->cache = $cache;
@@ -2704,12 +2755,15 @@ final class ManifestOp implements Operation
         }
         $e = ['p' => $rel, 't' => $t, 'm' => $st['mtime'], 'o' => sprintf('%04o', $st['mode'] & 07777)];
         if ($t === 'f') {
-            $h = $this->cache->hash($rel, $abs, $st);
+            $h = $this->cache->hash($rel, $abs, $st, $this->git);
             if ($h === null) {
                 $e['t'] = 'e';
             } else {
                 $e['s'] = $st['size'];
-                $e['h'] = $h;
+                $e['h'] = $h[0];
+                if ($h[1] !== null) {
+                    $e['g'] = $h[1];
+                }
             }
         } elseif ($t === 'l') {
             $target = @readlink($abs);

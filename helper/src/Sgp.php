@@ -10,7 +10,7 @@ namespace SyncGoPhant\Helper;
 final class Sgp
 {
     /** Must equal helper.Version in the Go code: sgp and the helper are released together. */
-    public const VERSION = '0.5.0';
+    public const VERSION = '0.6.0';
 
     public const PROTOCOL = 1;
 

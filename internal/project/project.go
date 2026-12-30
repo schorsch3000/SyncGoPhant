@@ -120,6 +120,20 @@ type Config struct {
 	History struct {
 		MaxAge string `yaml:"max_age,omitempty"` // e.g. 30d
 	} `yaml:"history"`
+	Snapshot Snapshot `yaml:"snapshot,omitempty"`
+}
+
+// Snapshot configures sgp snapshot: commits of the remote state into a bare
+// git repository.
+type Snapshot struct {
+	Repo        string `yaml:"repo,omitempty"`        // bare repository; relative to the working copy
+	Branch      string `yaml:"branch,omitempty"`      // default main
+	Author      string `yaml:"author,omitempty"`      // "Name <email>", default sgp snapshot <sgp@host>
+	EmptyDirs   *bool  `yaml:"empty_dirs,omitempty"`  // keep empty directories with a placeholder; default true
+	Placeholder string `yaml:"placeholder,omitempty"` // default .gitkeep
+	Push        string `yaml:"push,omitempty"`        // remote to push to after each commit
+	MaxLines    int    `yaml:"max_lines,omitempty"`   // commit body limit, default 1000
+	RetryDelay  string `yaml:"retry_delay,omitempty"` // before refetching files that changed while downloading, default 5s
 }
 
 // Project is a loaded working copy.

@@ -9,7 +9,7 @@ holds all settings; secrets never go into it.
   - [remote](#remote) - [include](#include) - [rules](#rules) - [lint](#lint) -
     [helper](#helper) - [transfer](#transfer) - [manifest](#manifest) -
     [merge](#merge) - [watch](#watch) - [completion](#completion) -
-    [history](#history) - [ftp](#ftp)
+    [history](#history) - [snapshot](#snapshot) - [ftp](#ftp)
 - [Full example](#full-example)
 
 ## The .sgp/ directory
@@ -241,6 +241,23 @@ Defaults for `sgp watch`; the command-line flags override them.
 |---|---|---|---|
 | `history.max_age` | duration or days | `30d` | Runs in `.sgp/history/` older than this are deleted. Accepts `Nd` (days) or a Go duration (`72h`). The server trash has its own fixed retention of 30 days. |
 
+### snapshot
+
+Settings for `sgp snapshot`, which commits the remote state into a bare git
+repository (see [usage.md](usage.md#snapshots-into-git)). Every key can be
+overridden with the flag of the same name.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `snapshot.repo` | path | none | The bare repository (`--git`). Relative paths are relative to the working copy. It must exist; `sgp snapshot --init` creates it. |
+| `snapshot.branch` | string | `main` | Branch the commits go to. |
+| `snapshot.author` | string | `sgp snapshot <sgp@HOSTNAME>` | Author and committer, as `Name <email>`. |
+| `snapshot.empty_dirs` | bool | `true` | Keep empty directories by putting a placeholder file into them. The placeholder is removed as soon as the directory gets content, and goes away with the directory. |
+| `snapshot.placeholder` | file name | `.gitkeep` | Name of the placeholder file. A real remote file of that name is committed as a normal file and marked in the commit message. |
+| `snapshot.push` | remote name | none | Push the branch to this remote of the bare repository after each commit. |
+| `snapshot.max_lines` | int | `1000` | Limit for the commit message body; above it, the folders with the most lines are summarized one by one. |
+| `snapshot.retry_delay` | duration | `5s` | Files that change while being downloaded are fetched again after this delay. |
+
 ### ftp
 
 Optional. Used only by `sgp helper install`, which uploads the rendered helper
@@ -320,6 +337,15 @@ completion:
 
 history:
   max_age: 30d
+
+snapshot:                           # sgp snapshot
+  repo: /srv/git/site.git
+  branch: main
+  author: sgp snapshot <sgp@example.com>
+  empty_dirs: true
+  placeholder: .gitkeep
+  push: origin                      # optional
+  max_lines: 1000
 
 ftp:                                # only for sgp helper install
   host: ftp.example.com

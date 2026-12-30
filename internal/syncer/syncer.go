@@ -50,6 +50,8 @@ type Syncer struct {
 
 	// Shards overrides manifest.shards (watch mode uses 1 for small scopes).
 	Shards int
+	// GitHash makes RemoteTree ask for git blob ids (sgp snapshot).
+	GitHash bool
 	// Annotate adds journal authors and locks to plan reasons (status etc.).
 	Annotate bool
 
@@ -243,7 +245,7 @@ func (s *Syncer) RemoteTree(ctx context.Context, scope plan.Scope, exclude []str
 					excl = append(excl, e)
 				}
 			}
-			errs[i] = s.C.Manifest(ctx, remote.ManifestOptions{Prefixes: pt.prefixes, Exclude: excl, Shard: pt.shard, Shards: shards},
+			errs[i] = s.C.Manifest(ctx, remote.ManifestOptions{Prefixes: pt.prefixes, Exclude: excl, Shard: pt.shard, Shards: shards, GitHash: s.GitHash},
 				func(e remote.Entry) error {
 					mu.Lock()
 					all[e.Path] = e
@@ -344,7 +346,7 @@ func (s *Syncer) toTree(all map[string]remote.Entry, scope plan.Scope) plan.Tree
 		if !scope.Contains(p) || s.Ignore.Ignored(p, e.Type == "d") {
 			continue
 		}
-		pe := plan.Entry{Size: e.Size, Mtime: e.Mtime, Hash: e.Hash, Mode: e.Mode}
+		pe := plan.Entry{Size: e.Size, Mtime: e.Mtime, Hash: e.Hash, Mode: e.Mode, GitHash: e.GitHash}
 		switch e.Type {
 		case "f":
 			pe.Type = plan.File
@@ -354,8 +356,9 @@ func (s *Syncer) toTree(all map[string]remote.Entry, scope plan.Scope) plan.Tree
 			pe.Type = plan.Symlink
 			pe.Target = e.Target // empty with a helper before 0.3.0: skipped by the planner
 		case "e":
+			// Kept as "other": never planned as a deletion on the other side.
 			fmt.Fprintf(s.Err, "warning: remote file not readable by the helper: %s\n", p)
-			continue
+			pe.Type = plan.Other
 		default:
 			pe.Type = plan.Other
 		}

@@ -7,7 +7,8 @@ namespace SyncGoPhant\Helper;
 /**
  * Lists the tree as gzip-able JSON lines: p (path), t (f/d/l/o, e =
  * unreadable), m (mtime), o (mode), and for files s (size) and h (sha1), for
- * symlinks k (target), s and h (link hash). Several prefixes may be given
+ * symlinks k (target), s and h (link hash). With `githash`, files also get g
+ * (git's blob id, computed only when asked). Several prefixes may be given
  * (watch mode lists just the changed paths), excluded directories are not
  * walked, and the work can be split into shards by crc32 of the path.
  */
@@ -20,6 +21,9 @@ final class ManifestOp implements Operation
     private Sealer $out;
 
     private HashCache $cache;
+
+    /** Also report git's blob ids (g), for sgp snapshot. */
+    private bool $git = false;
 
     public function run(Context $c, Params $p, Input $in, Sealer $out): void
     {
@@ -60,6 +64,7 @@ final class ManifestOp implements Operation
             return true;
         };
 
+        $this->git = $p->bool('githash');
         $cache = new HashCache($paths);
         $this->out = $out;
         $this->cache = $cache;
@@ -122,12 +127,15 @@ final class ManifestOp implements Operation
         }
         $e = ['p' => $rel, 't' => $t, 'm' => $st['mtime'], 'o' => sprintf('%04o', $st['mode'] & 07777)];
         if ($t === 'f') {
-            $h = $this->cache->hash($rel, $abs, $st);
+            $h = $this->cache->hash($rel, $abs, $st, $this->git);
             if ($h === null) {
                 $e['t'] = 'e';
             } else {
                 $e['s'] = $st['size'];
-                $e['h'] = $h;
+                $e['h'] = $h[0];
+                if ($h[1] !== null) {
+                    $e['g'] = $h[1];
+                }
             }
         } elseif ($t === 'l') {
             $target = @readlink($abs);

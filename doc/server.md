@@ -39,7 +39,7 @@ Requirements on the server:
 `sgp info` shows what the server offers:
 
 ```
-helper     0.5.0 (protocol 1, local 0.5.0)
+helper     0.6.0 (protocol 1, local 0.6.0)
 php        8.2.12 on Linux, Apache
 jail       /var/www/web123/htdocs
 data dir   .sgp-data-7f3a9c01
