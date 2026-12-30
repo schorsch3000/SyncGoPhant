@@ -3,6 +3,7 @@ package syncer
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -437,6 +438,7 @@ func PrintReport(s *Syncer, rep *Report) {
 	if n := rep.Done[plan.Conflict]; n > 0 {
 		parts = append(parts, fmt.Sprintf("%d resolved", n))
 	}
+	printEntries(s.Out, rep.Entries)
 	for _, n := range rep.Notes {
 		fmt.Fprintln(s.Err, paint(colBlue, "i ")+n)
 	}
@@ -449,5 +451,26 @@ func PrintReport(s *Syncer, rep *Report) {
 	}
 	if len(parts) > 0 {
 		fmt.Fprintln(s.Out, "done: "+strings.Join(parts, ", "))
+	}
+}
+
+// printEntries lists the paths that were handled, by path.
+func printEntries(w io.Writer, entries []Entry) {
+	list := make([]Entry, 0, len(entries))
+	for _, e := range entries {
+		if e.Kind != plan.Record && e.Kind != plan.Forget {
+			list = append(list, e)
+		}
+	}
+	sort.SliceStable(list, func(i, j int) bool { return list[i].Path < list[j].Path })
+	for _, e := range list {
+		label, name := e.Kind.String(), e.Path
+		switch e.Kind {
+		case plan.Conflict:
+			label = "resolved"
+		case plan.MkdirLocal, plan.MkdirRemote, plan.RmdirLocal, plan.RmdirRemote:
+			name += "/"
+		}
+		fmt.Fprintf(w, "%s %s\n", paint(kindColor(e.Kind), fmt.Sprintf("%-13s", label)), name)
 	}
 }
