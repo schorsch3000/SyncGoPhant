@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -53,10 +54,20 @@ func Start(t testing.TB) *Server {
 	l.Close()
 	cmd := exec.Command(php, "-d", "post_max_size=64M", "-S", addr, "-t", root)
 	cmd.Env = append(os.Environ(), "PHP_CLI_SERVER_WORKERS=4")
+	// Own process group: the server forks workers, which must die with it
+	// before the temp dir is removed (they may still be writing to it).
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	t.Cleanup(func() {
+		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		cmd.Wait()
+		// Wait until the workers are gone too.
+		for i := 0; i < 100 && syscall.Kill(-cmd.Process.Pid, 0) == nil; i++ {
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
 	url := fmt.Sprintf("http://%s/sgp.php", addr)
 	for i := 0; ; i++ {
 		resp, err := http.Get(url)
